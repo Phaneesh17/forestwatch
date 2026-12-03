@@ -9,7 +9,6 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
@@ -26,8 +25,6 @@ MIN_DATE, MAX_AREA_HA = date(2017, 1, 1), 100_000
 
 @asynccontextmanager
 async def lifespan(app):
-    if len(settings.jwt_secret) < 32:
-        raise RuntimeError("JWT_SECRET must be set to a random value of at least 32 characters.")
     Base.metadata.create_all(engine)
     Path(settings.image_dir).mkdir(parents=True, exist_ok=True)
     sched = BackgroundScheduler(daemon=True)
@@ -399,26 +396,3 @@ def report_pdf(analysis_id: int, db: Session = Depends(get_db), user: User = Dep
     r = own(db, DeforestationAnalysis, analysis_id, user)
     pdf = reports.analysis_pdf(r, str(services.img_dir(r.id) / "comparison.png"))
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="forestwatch_report_{r.id}.pdf"'})
-
-
-# ---------- serve the built website from the same origin (one URL, no CORS needed) ----------
-def _find_dist():
-    for p in (settings.frontend_dist, Path(__file__).resolve().parents[2] / "frontend" / "dist", Path(__file__).resolve().parents[1] / "static"):
-        if p and Path(p, "index.html").exists():
-            return Path(p)
-    return None
-
-
-_dist = _find_dist()
-if _dist:
-    if (_dist / "assets").exists():
-        app.mount("/assets", StaticFiles(directory=_dist / "assets"), name="assets")
-
-    @app.get("/{path:path}", include_in_schema=False)
-    def spa(path: str):
-        if path.startswith("api/"):
-            raise HTTPException(404, "Not found.")
-        f = (_dist / path).resolve()
-        if path and f.is_file() and _dist.resolve() in f.parents:
-            return FileResponse(f)
-        return FileResponse(_dist / "index.html", headers={"Cache-Control": "no-cache"})

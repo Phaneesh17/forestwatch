@@ -18,10 +18,3 @@ First use:
 2. Install Python 3.11+ and Node.js 18+.
 3. Run START_FORESTWATCH.bat.
 4. Register an account and try Demo mode first.
-
-
-Deployment update
------------------
-- Re-enabled real sign-in (JWT). Earlier builds had it disabled, which is unsafe on a public URL.
-- Backend serves the built website (single origin). Added Dockerfile, render.yaml, DEPLOY.md, Chrome install (PWA) manifest.
-- Not verified here: no network in the build sandbox, so npm build and docker build were not run.

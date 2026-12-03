@@ -9,12 +9,10 @@ def _f(name, default):
 
 
 class Settings:
-    database_url = (lambda u: ("postgresql+psycopg2://" + u.split("://", 1)[1]) if u.startswith(("postgres://", "postgresql://")) else u)(
-        os.getenv("DATABASE_URL", "sqlite:///./forestwatch_dev.db"))
+    database_url = os.getenv("DATABASE_URL", "sqlite:///./forestwatch_dev.db")
     jwt_secret = os.getenv("JWT_SECRET", "")
     jwt_expire_minutes = int(os.getenv("JWT_EXPIRE_MINUTES", "720"))
     cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-    frontend_dist = os.getenv("FRONTEND_DIST", "")
     image_dir = os.getenv("IMAGE_DIR", "./data/images")
 
     sh_provider = os.getenv("SH_PROVIDER", "cdse").lower()

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { Routes, Route, NavLink } from "react-router-dom";
-import { LayoutDashboard, Map, ScanSearch, BrainCircuit, BellRing, BarChart3, MapPin, Trees, Menu, LogOut } from "lucide-react";
+import { LayoutDashboard, Map, ScanSearch, BrainCircuit, BellRing, BarChart3, MapPin, Trees, Menu } from "lucide-react";
 import Dashboard from "./pages/Dashboard.jsx";
 import LiveMap from "./pages/LiveMap.jsx";
 import Detect from "./pages/Detect.jsx";
@@ -8,8 +8,6 @@ import AIAnalysis from "./pages/AIAnalysis.jsx";
 import Alerts from "./pages/Alerts.jsx";
 import Analytics from "./pages/Analytics.jsx";
 import Locations from "./pages/Locations.jsx";
-import Login from "./pages/Login.jsx";
-import { api, hasToken, setToken, setAuthLostHandler } from "./api.js";
 
 const AuthCtx = createContext(null);
 export const useAuth = () => useContext(AuthCtx);
@@ -21,7 +19,6 @@ const NAV = [
 
 function Shell({ children }) {
   const [open, setOpen] = useState(false);
-  const { user, logout } = useAuth();
   return (
     <div className="flex h-full">
       <aside className={`fixed inset-y-0 left-0 z-[2000] w-64 transform border-r border-white/10 bg-canopy-950/95 p-4 backdrop-blur transition md:static md:translate-x-0 ${open ? "translate-x-0" : "-translate-x-full"}`}>
@@ -34,8 +31,7 @@ function Shell({ children }) {
             </NavLink>))}
         </nav>
         <div className="absolute inset-x-4 bottom-4 border-t border-white/10 px-2 pt-3 text-xs text-white/45">
-          <div className="mb-2 truncate" title={user.email}>{user.name}</div>
-          <button className="flex items-center gap-2 text-white/60 hover:text-white" onClick={logout}><LogOut className="h-3.5 w-3.5" />Sign out</button>
+          Local workspace · No account required
         </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-y-auto">
@@ -50,19 +46,9 @@ function Shell({ children }) {
 }
 
 export default function App() {
-  const [user, setUser] = useState(null);
-  const [checking, setChecking] = useState(hasToken());
-  const logout = () => { setToken(null); setUser(null); };
-
-  useEffect(() => {
-    setAuthLostHandler(() => setUser(null));
-    if (hasToken()) api.get("/api/auth/me").then(setUser).catch(() => setToken(null)).finally(() => setChecking(false));
-  }, []);
-
-  if (checking) return <div className="flex h-full items-center justify-center text-white/60">Loading...</div>;
-  if (!user) return <Login onAuthed={setUser} />;
+  const [user, setUser] = useState({ id: 1, name: "Local user", email: "local@forestwatch", notify_email: false, smtp_configured: false });
   return (
-    <AuthCtx.Provider value={{ user, setUser, logout }}>
+    <AuthCtx.Provider value={{ user, setUser }}>
       <Shell><Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/map" element={<LiveMap />} />

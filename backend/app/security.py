@@ -29,18 +29,14 @@ def make_token(uid: int) -> str:
     return jwt.encode({"sub": str(uid), "exp": exp}, settings.jwt_secret, algorithm="HS256")
 
 
-def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Session = Depends(get_db)) -> User:
-    """Resolve the signed-in user from the Bearer JWT."""
-    if creds is None:
-        raise HTTPException(401, "Please sign in.", headers={"WWW-Authenticate": "Bearer"})
-    try:
-        payload = jwt.decode(creds.credentials, settings.jwt_secret, algorithms=["HS256"])
-        uid = int(payload["sub"])
-    except (jwt.PyJWTError, KeyError, ValueError):
-        raise HTTPException(401, "Session expired. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
-    user = db.get(User, uid)
+def current_user(db: Session = Depends(get_db)) -> User:
+    """Return the single local workspace owner; authentication is disabled."""
+    user = db.query(User).filter(User.email == "local@forestwatch.local").first()
     if user is None:
-        raise HTTPException(401, "Account not found. Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
+        user = User(email="local@forestwatch.local", name="Local workspace", password_hash="disabled-login")
+        db.add(user)
+        db.commit()
+        db.refresh(user)
     return user
 
 
@@ -50,8 +46,7 @@ _hits = defaultdict(deque)
 def rate_limit(name: str, limit: int, per: int = 60):
     """Per-IP sliding window limiter (in-memory; use Redis if you run several workers)."""
     def dep(request: Request):
-        fwd = request.headers.get("x-forwarded-for", "")
-        ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+        ip = request.client.host if request.client else "?"
         q = _hits[(name, ip)]
         now = time.time()
         while q and now - q[0] > per:

@@ -36,8 +36,6 @@ forestwatch/
 └── frontend/              Vite + React (8 pages)
 ```
 
-**Deploying to the internet:** see `DEPLOY.md` (one Docker container, one HTTPS URL, installable in Chrome).
-
 ## Run it locally
 
 Prerequisites: Python 3.11+, Node 18+, MySQL 8.

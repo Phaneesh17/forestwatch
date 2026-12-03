@@ -15,7 +15,7 @@ async function req(method, path, body, raw) {
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error("Cannot reach the ForestWatch server. Check your internet connection and try again.");
+    throw new Error("Cannot reach the ForestWatch server. Is the backend running on port 8000?");
   }
   if (res.status === 401 && token && !path.startsWith("/api/auth/login")) { setToken(null); onAuthLost(); }
   if (!res.ok) {
