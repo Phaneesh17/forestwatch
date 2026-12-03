@@ -1,0 +1,22 @@
+# Render Blueprint: New > Blueprint > pick your repo. Gives you https://forestwatch-ai.onrender.com
+services:
+  - type: web
+    name: forestwatch-ai
+    runtime: docker
+    plan: starter            # persistent disk needs a paid plan; see README for the free option
+    healthCheckPath: /api/health
+    disk:
+      name: forestwatch-data
+      mountPath: /data
+      sizeGB: 2
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SH_PROVIDER
+        value: cdse
+      - key: SH_CLIENT_ID
+        sync: false          # you enter these in the Render dashboard
+      - key: SH_CLIENT_SECRET
+        sync: false
+      - key: GFW_API_KEY
+        sync: false
