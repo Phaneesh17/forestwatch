@@ -1,43 +1,45 @@
+import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
-import bcrypt
-import jwt
+
 from fastapi import Depends, HTTPException, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .config import settings
+
 from .db import get_db
-from .models import User
+from .models import User, DeforestationAnalysis
 
-bearer = HTTPBearer(auto_error=False)
+# ForestWatch runs as a single-user local app: there is no sign-in. Every request belongs to one workspace owner.
+LOCAL_EMAIL = "local@forestwatch.local"
+_owner = {"id": None}
+_lock = threading.Lock()
 
 
-def hash_password(p: str) -> str:
-    return bcrypt.hashpw(p.encode()[:72], bcrypt.gensalt(12)).decode()
-
-
-def verify_password(p: str, h: str) -> bool:
+def _pick_or_create(db: Session) -> User:
+    """Prefer the account that already owns the most analyses, so work saved before sign-in was removed stays visible."""
+    row = db.execute(select(DeforestationAnalysis.user_id, func.count()).group_by(DeforestationAnalysis.user_id).order_by(func.count().desc())).first()
+    u = db.get(User, row[0]) if row else None
+    u = u or db.scalar(select(User).order_by(User.id))
+    if u:
+        return u
     try:
-        return bcrypt.checkpw(p.encode()[:72], h.encode())
-    except ValueError:
-        return False
-
-
-def make_token(uid: int) -> str:
-    exp = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_expire_minutes)
-    return jwt.encode({"sub": str(uid), "exp": exp}, settings.jwt_secret, algorithm="HS256")
+        u = User(email=LOCAL_EMAIL, name="Local workspace", password_hash="!")  # "!" can never match a password hash
+        db.add(u); db.commit()
+    except IntegrityError:
+        db.rollback()
+        u = db.scalar(select(User).where(User.email == LOCAL_EMAIL))
+    return u
 
 
 def current_user(db: Session = Depends(get_db)) -> User:
-    """Return the single local workspace owner; authentication is disabled."""
-    user = db.query(User).filter(User.email == "local@forestwatch.local").first()
-    if user is None:
-        user = User(email="local@forestwatch.local", name="Local workspace", password_hash="disabled-login")
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-    return user
+    uid = _owner["id"]
+    u = db.get(User, uid) if uid else None
+    if not u:
+        with _lock:
+            u = _pick_or_create(db)
+            _owner["id"] = u.id
+    return u
 
 
 _hits = defaultdict(deque)

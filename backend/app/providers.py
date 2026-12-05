@@ -1,7 +1,9 @@
 """All outbound calls to external services. API secrets never leave the backend."""
 import io
+import re
 import time
 import threading
+from collections import OrderedDict
 from datetime import date, timedelta
 import httpx
 import numpy as np
@@ -11,9 +13,9 @@ from .config import settings
 TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 CDSE_ODATA = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
 GFW_API = "https://data-api.globalforestwatch.org"
-GIBS = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best"
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
-UA = {"User-Agent": "ForestWatchAI/1.0 (self-hosted deforestation monitoring)"}
+PHOTON = "https://photon.komoot.io/api/"
+UA = {"User-Agent": "ForestWatchAI/1.1 (self-hosted deforestation monitoring)"}
 
 
 class ProviderError(Exception):
@@ -142,60 +144,113 @@ def gfw_tree_cover_loss(bbox):
     return [{"year": int(x["year"]), "loss_ha": round(float(x["loss_ha"]), 2)} for x in r.json().get("data", []) if x.get("year")]
 
 
-def geocode(q, limit=6):
+# ---------------------------------------------------------------- place search
+_COORD = re.compile(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$")
+_geo_cache: "OrderedDict[str, tuple[float, list]]" = OrderedDict()
+_geo_lock = threading.Lock()
+_geo_last = [0.0]
+MIN_HALF_DEG = 0.01  # ~1.1 km: smallest box we ever zoom to, so a village or a pin is not shown at street level
+
+
+def _box_around(lat, lon, half=MIN_HALF_DEG):
+    return [max(-180.0, lon - half), max(-90.0, lat - half), min(180.0, lon + half), min(90.0, lat + half)]
+
+
+def _sane_bbox(bb, lat, lon):
+    """Nominatim/Photon boxes can be degenerate, tiny (a single building) or wrap the antimeridian."""
     try:
-        r = httpx.get(NOMINATIM, params={"q": q, "format": "jsonv2", "limit": limit}, headers=UA, timeout=15)
-    except httpx.HTTPError as e:
-        raise ProviderError(f"Place search unreachable: {e.__class__.__name__}")
-    if r.status_code != 200:
-        raise ProviderError(f"Place search error {r.status_code}")
-    return [{"name": x["display_name"], "lat": float(x["lat"]), "lon": float(x["lon"]),
-             "bbox": [float(x["boundingbox"][2]), float(x["boundingbox"][0]), float(x["boundingbox"][3]), float(x["boundingbox"][1])]}
-            for x in r.json()]
+        w, s, e, n = (float(x) for x in bb)
+    except (TypeError, ValueError):
+        return _box_around(lat, lon)
+    if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+        return _box_around(lat, lon)
+    if (e - w) < MIN_HALF_DEG or (n - s) < MIN_HALF_DEG:
+        return _box_around(lat, lon, max(MIN_HALF_DEG, (e - w) / 2, (n - s) / 2))
+    return [w, s, e, n]
 
 
-_status = {"t": 0, "v": None}
-
-
-def api_status(force=False):
-    if not force and _status["v"] and time.time() - _status["t"] < 60:
-        return _status["v"]
-    out = {}
-
-    def probe(name, fn):
-        t = time.time()
-        try:
-            msg = fn()
-            out[name] = {"ok": True, "message": msg or "Connected", "ms": int((time.time() - t) * 1000)}
-        except ProviderError as e:
-            out[name] = {"ok": False, "message": str(e), "ms": int((time.time() - t) * 1000)}
-        except Exception as e:
-            out[name] = {"ok": False, "message": f"{e.__class__.__name__}", "ms": int((time.time() - t) * 1000)}
-
-    def sh():
-        _token()
-        return f"Authenticated ({settings.sh_provider})"
-
-    def cdse():
-        r = httpx.get(CDSE_ODATA, params={"$top": 1}, timeout=15, headers=UA)
-        if r.status_code != 200:
-            raise ProviderError(f"Catalogue returned {r.status_code}")
-
-    def gibs():
-        d = date.today() - timedelta(days=3)
-        r = httpx.get(f"{GIBS}/MODIS_Terra_CorrectedReflectance_TrueColor/default/{d}/GoogleMapsCompatible_Level9/0/0/0.jpg", timeout=15)
-        if r.status_code != 200:
-            raise ProviderError(f"Tile service returned {r.status_code}")
-
-    def gfw():
-        if not settings.gfw_api_key:
-            raise ProviderError("GFW_API_KEY not set", 503)
-        r = httpx.get(f"{GFW_API}/dataset/umd_tree_cover_loss/latest", headers={"x-api-key": settings.gfw_api_key, **UA}, timeout=15)
-        if r.status_code != 200:
-            raise ProviderError(f"Data API returned {r.status_code}")
-
-    for n, f in (("sentinel_hub", sh), ("copernicus_catalogue", cdse), ("nasa_gibs", gibs), ("global_forest_watch", gfw)):
-        probe(n, f)
-    out["provider"] = settings.sh_provider
-    _status.update(t=time.time(), v=out)
+def _dedupe(rows):
+    seen, out = set(), []
+    for r in rows:
+        k = (r["title"].lower(), round(r["lat"], 1), round(r["lon"], 1))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
     return out
+
+
+def _nominatim(q, limit):
+    params = {"q": q, "format": "jsonv2", "limit": limit, "addressdetails": 1, "dedupe": 1, "accept-language": "en"}
+    if settings.geocoder_email:
+        params["email"] = settings.geocoder_email
+    with _geo_lock:  # Nominatim's usage policy: at most one request per second
+        wait = 1.0 - (time.time() - _geo_last[0])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            r = httpx.get(NOMINATIM, params=params, headers=UA, timeout=12)
+        finally:
+            _geo_last[0] = time.time()
+    if r.status_code != 200:
+        raise ProviderError(f"Nominatim returned {r.status_code}")
+    out = []
+    for x in r.json():
+        lat, lon = float(x["lat"]), float(x["lon"])
+        a = x.get("address", {})
+        title = x.get("name") or x["display_name"].split(",")[0]
+        place = a.get("city") or a.get("town") or a.get("village") or a.get("municipality") or a.get("county") or a.get("state_district")
+        parts = [p for p in (place, a.get("state"), a.get("country")) if p and p != title]
+        bb = x.get("boundingbox") or []
+        out.append({"title": title, "subtitle": ", ".join(dict.fromkeys(parts)), "kind": (x.get("addresstype") or x.get("type") or "").replace("_", " "),
+                    "lat": lat, "lon": lon, "bbox": _sane_bbox([bb[2], bb[0], bb[3], bb[1]] if len(bb) == 4 else None, lat, lon),
+                    "name": x["display_name"], "source": "OpenStreetMap"})
+    return out
+
+
+def _photon(q, limit):
+    r = httpx.get(PHOTON, params={"q": q, "limit": limit, "lang": "en"}, headers=UA, timeout=12)
+    if r.status_code != 200:
+        raise ProviderError(f"Photon returned {r.status_code}")
+    out = []
+    for f in r.json().get("features", []):
+        pr, (lon, lat) = f.get("properties", {}), f["geometry"]["coordinates"][:2]
+        ext = pr.get("extent")  # [minLon, maxLat, maxLon, minLat]
+        title = pr.get("name") or pr.get("city") or pr.get("state") or pr.get("country")
+        if not title:
+            continue
+        parts = [p for p in (pr.get("city") if pr.get("city") != title else None, pr.get("state"), pr.get("country")) if p and p != title]
+        out.append({"title": title, "subtitle": ", ".join(dict.fromkeys(parts)), "kind": (pr.get("osm_value") or "").replace("_", " "),
+                    "lat": float(lat), "lon": float(lon), "bbox": _sane_bbox([ext[0], ext[3], ext[2], ext[1]] if ext else None, lat, lon),
+                    "name": ", ".join([title] + parts), "source": "Photon / OpenStreetMap"})
+    return out
+
+
+def geocode(q, limit=8):
+    """Place search. Accepts 'lat, lon' directly, otherwise Nominatim with Photon as a fallback."""
+    q = " ".join(q.split())
+    m = _COORD.match(q)
+    if m:
+        lat, lon = float(m.group(1)), float(m.group(2))
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return [{"title": f"{lat:.5f}, {lon:.5f}", "subtitle": "Coordinates", "kind": "point", "lat": lat, "lon": lon,
+                     "bbox": _box_around(lat, lon, 0.02), "name": f"{lat:.5f}, {lon:.5f}", "source": "Coordinates"}]
+    key = q.lower()
+    hit = _geo_cache.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    rows, errs = [], []
+    for fn in (_nominatim, _photon):
+        try:
+            rows = _dedupe(fn(q, limit))
+        except (httpx.HTTPError, ProviderError, KeyError, ValueError, IndexError) as e:
+            errs.append(str(e) or e.__class__.__name__)
+            continue
+        if rows:
+            break
+    if not rows and len(errs) == 2:
+        raise ProviderError("Place search is temporarily unavailable. You can still type coordinates like 12.97, 77.59. (" + "; ".join(errs) + ")")
+    _geo_cache[key] = (time.time(), rows)
+    while len(_geo_cache) > 200:
+        _geo_cache.popitem(last=False)
+    return rows

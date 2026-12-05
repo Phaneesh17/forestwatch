@@ -1,32 +1,37 @@
-import io
+import base64
+import shutil
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, FileResponse
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
-from sqlalchemy import select, func
-from sqlalchemy.exc import IntegrityError
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 
-from . import analysis as an, providers, reports, services
+from . import analysis as an, insights, providers, reports, services
 from .config import settings
 from .db import Base, engine, get_db
 from .models import (User, MonitoredLocation, SatelliteImage, DeforestationAnalysis, DeforestationAlert, AnalysisHistory)
-from .security import hash_password, verify_password, make_token, current_user, rate_limit
+from .security import current_user, rate_limit
 
 MIN_DATE, MAX_AREA_HA = date(2017, 1, 1), 100_000
+API_VERSION = 2  # the frontend refuses to run against an older backend (e.g. a stale one still listening on port 8000)
+ALERT_STATUS = "^(NEW|REVIEWED|DISMISSED)$"
 
 
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine)
     Path(settings.image_dir).mkdir(parents=True, exist_ok=True)
+    with engine.begin() as c:  # alerts left behind by deletes made before foreign keys were enforced on SQLite
+        c.execute(delete(DeforestationAlert).where(~DeforestationAlert.analysis_id.in_(select(DeforestationAnalysis.id))))
     sched = BackgroundScheduler(daemon=True)
     sched.add_job(services.scheduler_tick, "interval", minutes=settings.tick_minutes, max_instances=1, coalesce=True)
     sched.start()
@@ -34,9 +39,9 @@ async def lifespan(app):
     sched.shutdown(wait=False)
 
 
-app = FastAPI(title="ForestWatch AI", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=False,
-                   allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+app = FastAPI(title="ForestWatch AI", version="1.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+                   allow_credentials=False, allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 
 
 @app.exception_handler(providers.ProviderError)
@@ -57,13 +62,6 @@ def check_bbox(b):
     return [float(x) for x in b]
 
 
-def parse_bbox(s: str):
-    try:
-        return check_bbox([float(x) for x in s.split(",")])
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-
-
 def check_dates(before: date, after: date):
     if before >= after: raise ValueError("The older date must be before the recent date")
     if before < MIN_DATE: raise ValueError("Sentinel-2 L2A coverage starts in 2017")
@@ -76,17 +74,6 @@ class BBoxModel(BaseModel):
     @field_validator("bbox")
     @classmethod
     def _b(cls, v): return check_bbox(v)
-
-
-class Register(BaseModel):
-    email: EmailStr
-    name: str = Field(min_length=1, max_length=120)
-    password: str = Field(min_length=8, max_length=72)
-
-
-class Login(BaseModel):
-    email: EmailStr
-    password: str = Field(max_length=72)
 
 
 class Thresholds(BaseModel):
@@ -124,15 +111,37 @@ class MonitoringIn(BaseModel):
     frequency_days: int = Field(7, ge=1, le=60)
 
 
-def uid_img(rec): return {k: f"/api/analysis/{rec.id}/image/{k}" for k in
-                          ("before", "after", "before_ndvi", "after_ndvi", "before_false", "after_false", "overlay", "comparison")}
+class StatusIn(BaseModel):
+    status: str = Field(pattern=ALERT_STATUS)
+
+
+class IdsIn(BaseModel):
+    ids: list[int] = Field(max_length=500)
+
+
+def parse_bbox(s: str):
+    try:
+        return check_bbox([float(x) for x in s.split(",")])
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+IMG_NAMES = ("before", "after", "before_ndvi", "after_ndvi", "before_false", "after_false", "overlay", "comparison")
+BLANK_PNG = an._png(np.zeros((1, 1, 4), np.uint8))
+
+
+def uid_img(rec): return {k: f"/api/analysis/{rec.id}/image/{k}" for k in IMG_NAMES}
+
+
+def sev_of(loss_ha):
+    return an.severity(loss_ha, services.sev_cfg()) if loss_ha and loss_ha > 0 else "NONE"
 
 
 def analysis_out(r: DeforestationAnalysis, extra=None):
     d = {c: getattr(r, c) for c in ("id", "location_id", "bbox", "place_name", "method", "thresholds", "mean_ndvi_before", "mean_ndvi_after",
                                     "forest_area_ha", "loss_ha", "uncertain_ha", "fire_ha", "loss_pct_of_forest", "valid_pixel_pct", "confidence", "is_demo", "report_text")}
     d.update(before_date=str(r.before_date), after_date=str(r.after_date), created_at=r.created_at.isoformat() if r.created_at else None,
-             total_area_ha=an.bbox_area_ha(r.bbox), images=uid_img(r),
+             total_area_ha=an.bbox_area_ha(r.bbox), images=uid_img(r), severity=sev_of(r.loss_ha),
              confidence_note="No validated model: this rule-based method does not report a statistical confidence.")
     d.update(extra or {})
     return d
@@ -160,85 +169,50 @@ def own(db, model, id_, user):
     return o
 
 
+def area_key(bbox, demo):
+    return tuple(round(x, 3) for x in bbox), bool(demo)
+
+
 # ---------- system ----------
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     db.execute(select(1))
-    return {"ok": True, "database": "connected", "satellite_credentials": settings.sh_configured, "gfw_key": bool(settings.gfw_api_key)}
+    return {"ok": True, "api": API_VERSION, "database": "connected", "satellite_credentials": settings.sh_configured, "gfw_key": bool(settings.gfw_api_key)}
 
 
-@app.get("/api/status")
-def status(refresh: bool = False, user=Depends(current_user)):
-    return providers.api_status(force=refresh)
-
-
-# ---------- auth ----------
-@app.post("/api/auth/register", status_code=201, dependencies=[Depends(rate_limit("auth", 10))])
-def register(p: Register, db: Session = Depends(get_db)):
-    u = User(email=p.email.lower(), name=p.name.strip(), password_hash=hash_password(p.password))
-    db.add(u)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback(); raise HTTPException(409, "An account with this email already exists.")
-    return {"token": make_token(u.id), "user": {"id": u.id, "name": u.name, "email": u.email, "notify_email": u.notify_email}}
-
-
-@app.post("/api/auth/login", dependencies=[Depends(rate_limit("auth", 10))])
-def login(p: Login, db: Session = Depends(get_db)):
-    u = db.scalar(select(User).where(User.email == p.email.lower()))
-    if not u or not verify_password(p.password, u.password_hash):
-        raise HTTPException(401, "Email or password is incorrect.")
-    return {"token": make_token(u.id), "user": {"id": u.id, "name": u.name, "email": u.email, "notify_email": u.notify_email}}
+# ---------- workspace owner (no sign-in) ----------
+def _user_out(u):
+    return {"id": u.id, "name": u.name, "email": u.email, "notify_email": u.notify_email, "smtp_configured": bool(settings.smtp_host)}
 
 
 @app.get("/api/auth/me")
 def me(u: User = Depends(current_user)):
-    return {"id": u.id, "name": u.name, "email": u.email, "notify_email": u.notify_email, "smtp_configured": bool(settings.smtp_host)}
+    return _user_out(u)
 
 
 @app.put("/api/auth/me")
 def update_me(body: dict, u: User = Depends(current_user), db: Session = Depends(get_db)):
     if "notify_email" in body:
         u.notify_email = bool(body["notify_email"]); db.commit()
-    return me(u)
+    return _user_out(u)
 
 
-# ---------- search / satellite ----------
-@app.get("/api/geocode")
+# ---------- place search / satellite ----------
+@app.get("/api/geocode", dependencies=[Depends(rate_limit("geo", 40))])
 def geocode(q: str = Query(min_length=2, max_length=120), user=Depends(current_user)):
     return providers.geocode(q)
 
 
-@app.get("/api/satellite/search")
-def sat_search(bbox: str, start: date, end: date, max_cloud: float = Query(30, ge=0, le=100), user=Depends(current_user)):
-    if start > end or start < MIN_DATE:
-        raise HTTPException(422, "Invalid date range.")
-    return {"products": providers.search_products(parse_bbox(bbox), start, end, max_cloud)}
-
-
-@app.get("/api/satellite/image", dependencies=[Depends(rate_limit("img", 30))])
-def sat_image(bbox: str, day: date, layer: str = Query("truecolor", pattern="^(truecolor|falsecolor|ndvi)$"),
-              max_cloud: float = Query(30, ge=0, le=100), window_days: int = Query(30, ge=1, le=120), user=Depends(current_user)):
-    if day > date.today() or day < MIN_DATE:
-        raise HTTPException(422, "Date out of range.")
-    arr, meta = providers.fetch_scene(parse_bbox(bbox), day - timedelta(days=window_days), day, max_cloud)
-    png = {"truecolor": an.true_color_png, "falsecolor": an.false_color_png, "ndvi": an.ndvi_png}[layer](arr)
-    return Response(png, media_type="image/png", headers={"X-Resolution-M": str(meta["resolution_m"])})
-
-
 @app.post("/api/satellite/compare", dependencies=[Depends(rate_limit("compare", 10))])
 def sat_compare(p: Compare, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    import base64
     b, a, meta = services.get_scenes(p.bbox, p.before_date, p.after_date, p.max_cloud, p.window_days, False)
     enc = lambda x: "data:image/png;base64," + base64.b64encode(x).decode()
     vb, va = an.valid_mask(b), an.valid_mask(a)
     services.log(db, user.id, "compare", f"{p.before_date} vs {p.after_date}"); db.commit()
-    return {"before": {"truecolor": enc(an.true_color_png(b)), "falsecolor": enc(an.false_color_png(b)), "ndvi": enc(an.ndvi_png(b)),
-                       "mean_ndvi": float(an.ndvi(b)[vb].mean()) if vb.any() else None, "valid_pct": float(vb.mean() * 100), "window": [str(meta["before"]["from"]), str(meta["before"]["to"])]},
-            "after": {"truecolor": enc(an.true_color_png(a)), "falsecolor": enc(an.false_color_png(a)), "ndvi": enc(an.ndvi_png(a)),
-                      "mean_ndvi": float(an.ndvi(a)[va].mean()) if va.any() else None, "valid_pct": float(va.mean() * 100), "window": [str(meta["after"]["from"]), str(meta["after"]["to"])]},
-            "resolution_m": meta["resolution_m"], "is_demo": False}
+    side = lambda arr, v, k: {"truecolor": enc(an.true_color_png(arr)), "falsecolor": enc(an.false_color_png(arr)), "ndvi": enc(an.ndvi_png(arr)),
+                              "mean_ndvi": float(an.ndvi(arr)[v].mean()) if v.any() else None, "valid_pct": float(v.mean() * 100),
+                              "window": [str(meta[k]["from"]), str(meta[k]["to"])]}
+    return {"before": side(b, vb, "before"), "after": side(a, va, "after"), "resolution_m": meta["resolution_m"], "is_demo": False}
 
 
 @app.get("/api/forest/loss")
@@ -259,10 +233,10 @@ def detect(p: Detect, db: Session = Depends(get_db), user: User = Depends(curren
 
 
 @app.get("/api/analysis/history")
-def history(location_id: Optional[int] = None, limit: int = Query(50, le=200), db: Session = Depends(get_db), user: User = Depends(current_user)):
+def history(location_id: Optional[int] = None, limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db), user: User = Depends(current_user)):
     q = select(DeforestationAnalysis).where(DeforestationAnalysis.user_id == user.id)
     if location_id: q = q.where(DeforestationAnalysis.location_id == location_id)
-    rows = db.scalars(q.order_by(DeforestationAnalysis.created_at.desc()).limit(limit)).all()
+    rows = db.scalars(q.order_by(DeforestationAnalysis.created_at.desc(), DeforestationAnalysis.id.desc()).limit(limit)).all()
     return [analysis_out(r) for r in rows]
 
 
@@ -271,46 +245,118 @@ def get_analysis(aid: int, db: Session = Depends(get_db), user: User = Depends(c
     return analysis_out(own(db, DeforestationAnalysis, aid, user))
 
 
+@app.delete("/api/analysis/{aid}", status_code=204)
+def delete_analysis(aid: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    r = own(db, DeforestationAnalysis, aid, user)
+    services.log(db, user.id, "analysis_deleted", f"#{r.id} {r.place_name}")
+    db.delete(r); db.commit()
+    shutil.rmtree(services.img_dir(aid), ignore_errors=True)
+
+
+@app.get("/api/analysis/{aid}/insights")
+def analysis_insights(aid: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    r = own(db, DeforestationAnalysis, aid, user)
+    return _insights(db, r, user)
+
+
+def _insights(db, r, user):
+    key = area_key(r.bbox, r.is_demo)
+    same = [x for x in db.scalars(select(DeforestationAnalysis).where(DeforestationAnalysis.user_id == user.id)
+                                  .order_by(DeforestationAnalysis.after_date, DeforestationAnalysis.id).limit(500)).all() if area_key(x.bbox, x.is_demo) == key]
+    hist = [{"id": x.id, "before_date": str(x.before_date), "after_date": str(x.after_date), "loss_ha": x.loss_ha, "loss_pct": x.loss_pct_of_forest} for x in same]
+    return insights.build(r, insights.load_cls(services.img_dir(r.id) / "overlay.png"), services.sev_cfg(), hist, monitored=r.location_id is not None)
+
+
 @app.get("/api/analysis/{aid}/image/{name}")
 def analysis_image(aid: int, name: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     own(db, DeforestationAnalysis, aid, user)
-    if name not in uid_img(type("R", (), {"id": aid})()):
+    if name not in IMG_NAMES:
         raise HTTPException(404, "Unknown image.")
     f = services.img_dir(aid) / f"{name}.png"
-    if not f.exists(): raise HTTPException(404, "Image missing.")
+    if not f.exists():  # an empty pixel keeps the page quiet; the insights endpoint reports the missing file in words
+        return Response(BLANK_PNG, media_type="image/png", headers={"X-Placeholder": "1", "Cache-Control": "no-store"})
     return FileResponse(f, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
 
+@app.get("/api/analysis/{aid}/overlay")
+def analysis_overlay(aid: int, show: str = Query("loss,uncertain,fire,stable", pattern="^[a-z,]{0,40}$"),
+                     db: Session = Depends(get_db), user: User = Depends(current_user)):
+    own(db, DeforestationAnalysis, aid, user)
+    png = insights.filtered_overlay_png(services.img_dir(aid) / "overlay.png", [s for s in show.split(",") if s])
+    if png is None:
+        return Response(BLANK_PNG, media_type="image/png", headers={"X-Placeholder": "1", "Cache-Control": "no-store"})
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
 # ---------- alerts ----------
+@app.get("/api/alerts/summary")
+def alerts_summary(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    rows = db.execute(select(DeforestationAlert.status, DeforestationAlert.severity, func.count(), func.coalesce(func.sum(DeforestationAlert.loss_ha), 0))
+                      .where(DeforestationAlert.user_id == user.id).group_by(DeforestationAlert.status, DeforestationAlert.severity)).all()
+    by_status, open_sev, open_ha = {"NEW": 0, "REVIEWED": 0, "DISMISSED": 0}, {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}, 0.0
+    for status, sev, n, ha in rows:
+        by_status[status] = by_status.get(status, 0) + n
+        if status == "NEW":
+            open_sev[sev] = open_sev.get(sev, 0) + n
+            open_ha += float(ha)
+    return {"total": sum(by_status.values()), "by_status": by_status, "open_by_severity": open_sev, "open_loss_ha": round(open_ha, 1)}
+
+
 @app.get("/api/alerts")
 def alerts(severity: Optional[str] = Query(None, pattern="^(LOW|MEDIUM|HIGH|CRITICAL)$"), location_id: Optional[int] = None,
-           status: Optional[str] = Query(None, pattern="^(NEW|REVIEWED)$"), db: Session = Depends(get_db), user: User = Depends(current_user)):
+           status: Optional[str] = Query(None, pattern=ALERT_STATUS), db: Session = Depends(get_db), user: User = Depends(current_user)):
     q = select(DeforestationAlert).where(DeforestationAlert.user_id == user.id)
     if severity: q = q.where(DeforestationAlert.severity == severity)
     if location_id: q = q.where(DeforestationAlert.location_id == location_id)
     if status: q = q.where(DeforestationAlert.status == status)
-    return [alert_out(a) for a in db.scalars(q.order_by(DeforestationAlert.created_at.desc()).limit(500)).all()]
+    return [alert_out(a) for a in db.scalars(q.order_by(DeforestationAlert.created_at.desc(), DeforestationAlert.id.desc()).limit(500)).all()]
+
+
+@app.post("/api/alerts/review-all")
+def review_all(p: IdsIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    rows = db.scalars(select(DeforestationAlert).where(DeforestationAlert.user_id == user.id, DeforestationAlert.id.in_(p.ids), DeforestationAlert.status == "NEW")).all()
+    now = datetime.utcnow()
+    for a in rows:
+        a.status, a.reviewed_at = "REVIEWED", now
+    if rows:
+        services.log(db, user.id, "alerts_reviewed", f"{len(rows)} alerts marked reviewed")
+    db.commit()
+    return {"updated": len(rows)}
 
 
 @app.get("/api/alerts/{aid}")
 def alert_detail(aid: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     a = own(db, DeforestationAlert, aid, user)
-    return {**alert_out(a), "analysis": analysis_out(db.get(DeforestationAnalysis, a.analysis_id))}
+    r = db.get(DeforestationAnalysis, a.analysis_id)
+    if not r:
+        raise HTTPException(404, "The analysis behind this alert was deleted.")
+    cls = insights.load_cls(services.img_dir(r.id) / "overlay.png")
+    spots = an.hotspots(cls, r.bbox, 3)[0] if cls is not None else []
+    return {**alert_out(a), "analysis": analysis_out(r), "hotspots": spots}
+
+
+def _set_status(db, a, status):
+    a.status = status
+    a.reviewed_at = None if status == "NEW" else datetime.utcnow()
+    services.log(db, a.user_id, "alert_" + status.lower(), f"Alert {a.id} ({a.location_name})", a.analysis_id)
+    db.commit()
+    return alert_out(a)
+
+
+@app.put("/api/alerts/{aid}/status")
+def alert_status(aid: int, p: StatusIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    return _set_status(db, own(db, DeforestationAlert, aid, user), p.status)
 
 
 @app.put("/api/alerts/{aid}/review")
 def review_alert(aid: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    a = own(db, DeforestationAlert, aid, user)
-    a.status, a.reviewed_at = "REVIEWED", datetime.utcnow()
-    services.log(db, user.id, "alert_reviewed", f"Alert {a.id} ({a.location_name})", a.analysis_id)
-    db.commit()
-    return alert_out(a)
+    return _set_status(db, own(db, DeforestationAlert, aid, user), "REVIEWED")
 
 
 # ---------- locations & monitoring ----------
 @app.get("/api/locations")
 def locations(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    return [loc_out(l) for l in db.scalars(select(MonitoredLocation).where(MonitoredLocation.user_id == user.id).order_by(MonitoredLocation.created_at.desc()))]
+    return [loc_out(l) for l in db.scalars(select(MonitoredLocation).where(MonitoredLocation.user_id == user.id).order_by(MonitoredLocation.created_at.desc(), MonitoredLocation.id.desc()))]
 
 
 @app.post("/api/locations", status_code=201)
@@ -326,8 +372,11 @@ def add_location(p: LocationIn, db: Session = Depends(get_db), user: User = Depe
 @app.delete("/api/locations/{lid}", status_code=204)
 def delete_location(lid: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     l = own(db, MonitoredLocation, lid, user)
+    ids = [x for x in db.scalars(select(DeforestationAnalysis.id).where(DeforestationAnalysis.location_id == lid))]
     services.log(db, user.id, "location_deleted", l.name)
     db.delete(l); db.commit()
+    for i in ids:
+        shutil.rmtree(services.img_dir(i), ignore_errors=True)
 
 
 @app.put("/api/locations/{lid}/monitoring")
@@ -351,48 +400,96 @@ def check_now(lid: int, db: Session = Depends(get_db), user: User = Depends(curr
 
 
 # ---------- analytics & reports ----------
-def _rows(db, user, source):
+def _rows(db, user, source="all", date_from=None, date_to=None, unique=False):
     q = select(DeforestationAnalysis).where(DeforestationAnalysis.user_id == user.id)
     if source == "real": q = q.where(DeforestationAnalysis.is_demo.is_(False))
     if source == "demo": q = q.where(DeforestationAnalysis.is_demo.is_(True))
-    return db.scalars(q.order_by(DeforestationAnalysis.after_date)).all()
+    if date_from: q = q.where(DeforestationAnalysis.after_date >= date_from)
+    if date_to: q = q.where(DeforestationAnalysis.after_date <= date_to)
+    rows = db.scalars(q.order_by(DeforestationAnalysis.after_date, DeforestationAnalysis.id)).all()
+    return latest_per_area(rows) if unique else rows
+
+
+def latest_per_area(rows):
+    """rows must be oldest-first; the newest analysis of each area wins."""
+    latest = {area_key(r.bbox, r.is_demo): r for r in rows}
+    return sorted(latest.values(), key=lambda r: (r.after_date, r.id))
+
+
+def build_summary(db, user, source, date_from, date_to, unique):
+    every = _rows(db, user, source, date_from, date_to)
+    rows = latest_per_area(every) if unique else every
+    sev = services.sev_cfg()
+    locs = db.scalars(select(MonitoredLocation).where(MonitoredLocation.user_id == user.id)).all()
+    aq = select(DeforestationAlert).where(DeforestationAlert.user_id == user.id)
+    if source == "real": aq = aq.where(DeforestationAlert.is_demo.is_(False))
+    if source == "demo": aq = aq.where(DeforestationAlert.is_demo.is_(True))
+    if date_from: aq = aq.where(DeforestationAlert.detection_date >= date_from)
+    if date_to: aq = aq.where(DeforestationAlert.detection_date <= date_to)
+    alerts_ = db.scalars(aq).all()
+
+    monthly, yearly, area = defaultdict(lambda: [0.0, 0.0, 0.0]), defaultdict(float), defaultdict(lambda: {"loss": 0.0, "unc": 0.0, "fire": 0.0, "forest": 0.0, "n": 0, "last": None})
+    for r in rows:
+        m = monthly[r.after_date.strftime("%Y-%m")]
+        m[0] += r.loss_ha; m[1] += r.uncertain_ha; m[2] += r.fire_ha
+        yearly[str(r.after_date.year)] += r.loss_ha
+        a = area[r.place_name or "Unnamed"]
+        a["loss"] += r.loss_ha; a["unc"] += r.uncertain_ha; a["fire"] += r.fire_ha; a["forest"] += r.forest_area_ha; a["n"] += 1
+        a["last"] = max(a["last"], r.after_date) if a["last"] else r.after_date
+    forest = sum(r.forest_area_ha for r in rows)
+    total = sum(an.bbox_area_ha(r.bbox) for r in rows)
+    loss = sum(r.loss_ha for r in rows)
+    latest = latest_per_area(every)
+    sev_counts = {s: 0 for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}
+    for a in alerts_: sev_counts[a.severity] = sev_counts.get(a.severity, 0) + 1
+    by_area = sorted(({"area": k, "analyses": v["n"], "loss_ha": round(v["loss"], 1), "uncertain_ha": round(v["unc"], 1), "fire_ha": round(v["fire"], 1),
+                       "loss_pct": round(100 * v["loss"] / v["forest"], 2) if v["forest"] else 0.0, "latest": str(v["last"])} for k, v in area.items()), key=lambda x: -x["loss_ha"])[:10]
+    return {
+        "filters": {"source": source, "date_from": str(date_from) if date_from else None, "date_to": str(date_to) if date_to else None, "unique": unique},
+        "kpis": {"analyses": len(every), "areas": len(latest), "demo_count": sum(r.is_demo for r in every), "loss_ha": loss, "uncertain_ha": sum(r.uncertain_ha for r in rows),
+                 "fire_ha": sum(r.fire_ha for r in rows), "forest_ha": forest, "loss_pct": round(100 * loss / forest, 2) if forest else None,
+                 "forest_cover_pct": round(100 * forest / total, 1) if total else None, "alerts_open": sum(a.status == "NEW" for a in alerts_), "alerts_total": len(alerts_),
+                 "locations": len(locs), "monitored_area_ha": sum(l.area_ha for l in locs)},
+        "monthly": [{"month": k, "loss_ha": round(v[0], 1), "uncertain_ha": round(v[1], 1), "fire_ha": round(v[2], 1)} for k, v in sorted(monthly.items())],
+        "yearly": [{"year": k, "loss_ha": round(v, 1)} for k, v in sorted(yearly.items())],
+        "by_area": by_area,
+        "forest_by_area": sorted(({"area": r.place_name or "Unnamed", "forest_pct": round(100 * r.forest_area_ha / an.bbox_area_ha(r.bbox), 1), "date": str(r.after_date)} for r in latest if an.bbox_area_ha(r.bbox)),
+                                 key=lambda x: -x["forest_pct"])[:12],
+        "severity": [{"severity": s, "count": n} for s, n in sev_counts.items() if n],
+        "log": [{"id": r.id, "place": r.place_name or "Unnamed", "before_date": str(r.before_date), "after_date": str(r.after_date), "loss_ha": r.loss_ha, "loss_pct": r.loss_pct_of_forest,
+                 "uncertain_ha": r.uncertain_ha, "fire_ha": r.fire_ha, "forest_ha": r.forest_area_ha, "valid_pct": r.valid_pixel_pct, "is_demo": r.is_demo,
+                 "severity": sev_of(r.loss_ha), "created_at": r.created_at.isoformat() if r.created_at else None} for r in reversed(every[-300:])],
+    }
+
+
+SOURCE_RE = "^(all|real|demo)$"
 
 
 @app.get("/api/analytics/summary")
-def summary(source: str = Query("all", pattern="^(all|real|demo)$"), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    rows = _rows(db, user, source)
-    locs = db.scalars(select(MonitoredLocation).where(MonitoredLocation.user_id == user.id)).all()
-    active = db.scalar(select(func.count()).select_from(DeforestationAlert).where(DeforestationAlert.user_id == user.id, DeforestationAlert.status == "NEW"))
-    monthly, yearly, area, trend = defaultdict(float), defaultdict(float), defaultdict(float), []
-    for r in rows:
-        monthly[r.after_date.strftime("%Y-%m")] += r.loss_ha
-        yearly[str(r.after_date.year)] += r.loss_ha
-        area[r.place_name or "Unnamed"] += r.loss_ha
-        tot = an.bbox_area_ha(r.bbox)
-        trend.append({"date": str(r.after_date), "forest_pct": round(100 * r.forest_area_ha / tot, 1) if tot else 0, "place": r.place_name})
-    forest = sum(r.forest_area_ha for r in rows); total = sum(an.bbox_area_ha(r.bbox) for r in rows)
-    recent = db.scalars(select(AnalysisHistory).where(AnalysisHistory.user_id == user.id).order_by(AnalysisHistory.created_at.desc()).limit(10)).all()
-    return {"source": source, "analysis_count": len(rows), "demo_count": sum(r.is_demo for r in rows),
-            "monitored_area_ha": sum(l.area_ha for l in locs), "locations": len(locs), "active_alerts": active,
-            "total_loss_ha": sum(r.loss_ha for r in rows), "forest_analysed_ha": forest,
-            "forest_cover_pct": round(100 * forest / total, 1) if total else None,
-            "monthly": [{"month": k, "loss_ha": round(v, 1)} for k, v in sorted(monthly.items())],
-            "yearly": [{"year": k, "loss_ha": round(v, 1)} for k, v in sorted(yearly.items())],
-            "by_area": sorted([{"area": k, "loss_ha": round(v, 1)} for k, v in area.items()], key=lambda x: -x["loss_ha"])[:10],
-            "forest_trend": trend[-40:],
-            "recent_activity": [{"id": h.id, "action": h.action, "detail": h.detail, "at": h.created_at.isoformat(), "analysis_id": h.analysis_id} for h in recent],
-            "alert_points": [{"id": a.id, "lat": a.lat, "lon": a.lon, "severity": a.severity, "loss_ha": a.loss_ha, "name": a.location_name, "demo": a.is_demo}
-                             for a in db.scalars(select(DeforestationAlert).where(DeforestationAlert.user_id == user.id).limit(300))]}
+def summary(source: str = Query("all", pattern=SOURCE_RE), date_from: Optional[date] = None, date_to: Optional[date] = None, unique: bool = True,
+            db: Session = Depends(get_db), user: User = Depends(current_user)):
+    return build_summary(db, user, source, date_from, date_to, unique)
 
 
 @app.get("/api/reports/csv")
-def report_csv(source: str = Query("all", pattern="^(all|real|demo)$"), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    return Response(reports.analyses_csv(_rows(db, user, source)), media_type="text/csv",
+def report_csv(source: str = Query("all", pattern=SOURCE_RE), date_from: Optional[date] = None, date_to: Optional[date] = None, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    return Response(reports.analyses_csv(_rows(db, user, source, date_from, date_to), services.sev_cfg()), media_type="text/csv",
                     headers={"Content-Disposition": 'attachment; filename="forestwatch_analyses.csv"'})
+
+
+@app.get("/api/reports/summary-pdf")
+def report_summary_pdf(source: str = Query("all", pattern=SOURCE_RE), date_from: Optional[date] = None, date_to: Optional[date] = None, unique: bool = True,
+                       db: Session = Depends(get_db), user: User = Depends(current_user)):
+    s = build_summary(db, user, source, date_from, date_to, unique)
+    f = s["filters"]
+    text = (f"Source: {'all imagery' if source == 'all' else 'real Sentinel-2 only' if source == 'real' else 'demo only'}  |  "
+            f"Dates: {f['date_from'] or 'start'} to {f['date_to'] or 'today'}  |  Counting: {'latest analysis per area' if unique else 'every analysis'}")
+    pdf = reports.summary_pdf(s["kpis"], s["monthly"], s["by_area"], s["severity"], s["log"], text)
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": 'attachment; filename="forestwatch_summary.pdf"'})
 
 
 @app.get("/api/reports/pdf")
 def report_pdf(analysis_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     r = own(db, DeforestationAnalysis, analysis_id, user)
-    pdf = reports.analysis_pdf(r, str(services.img_dir(r.id) / "comparison.png"))
+    pdf = reports.analysis_pdf(r, str(services.img_dir(r.id) / "comparison.png"), _insights(db, r, user))
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="forestwatch_report_{r.id}.pdf"'})

@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
+from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from . import analysis as an
 from . import providers
@@ -93,10 +94,20 @@ def run_detection(db: Session, user: User, bbox, before_date: date, after_date: 
 
     alert = None
     if st["loss_ha"] >= settings.alert_min_ha:
-        alert = DeforestationAlert(user_id=user.id, analysis_id=rec.id, location_id=location.id if location else None, location_name=name,
-                                   lat=(bbox[1] + bbox[3]) / 2, lon=(bbox[0] + bbox[2]) / 2, detection_date=after_date,
-                                   loss_ha=st["loss_ha"], severity=an.severity(st["loss_ha"], sev_cfg()), is_demo=demo)
-        db.add(alert)
+        spots, _ = an.hotspots(cls, bbox, 1)
+        # point the alert at the largest clearing, not at the middle of the drawn box
+        lat, lon = (spots[0]["lat"], spots[0]["lon"]) if spots else ((bbox[1] + bbox[3]) / 2, (bbox[0] + bbox[2]) / 2)
+        sev = an.severity(st["loss_ha"], sev_cfg())
+        # re-running the same area and date (e.g. with new thresholds) refreshes the alert instead of adding a duplicate
+        alert = db.scalar(select(DeforestationAlert).where(
+            DeforestationAlert.user_id == user.id, DeforestationAlert.detection_date == after_date, DeforestationAlert.is_demo.is_(demo),
+            DeforestationAlert.location_name == name, func.abs(DeforestationAlert.lat - lat) < 0.05, func.abs(DeforestationAlert.lon - lon) < 0.05))
+        if alert:
+            alert.analysis_id, alert.loss_ha, alert.severity, alert.lat, alert.lon = rec.id, st["loss_ha"], sev, lat, lon
+        else:
+            alert = DeforestationAlert(user_id=user.id, analysis_id=rec.id, location_id=location.id if location else None, location_name=name,
+                                       lat=lat, lon=lon, detection_date=after_date, loss_ha=st["loss_ha"], severity=sev, is_demo=demo)
+            db.add(alert)
     if location:
         location.last_analysis_at = datetime.utcnow()
     log(db, user.id, "detect" + ("_demo" if demo else ""), f"{name}: {st['loss_ha']:.1f} ha suspected loss", rec.id)

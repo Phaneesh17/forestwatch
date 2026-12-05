@@ -99,6 +99,38 @@ def detect(before, after, bbox, th):
     return stats, cls
 
 
+def hotspots(cls, bbox, n=6):
+    """Largest connected patches of suspected loss (class 3), with centre coordinates and a shape hint.
+    Returns (list, summary). Coordinates are patch centroids, so an alert points at the clearing itself."""
+    loss = cls == 3
+    H, W = cls.shape
+    if not loss.any():
+        return [], {"count": 0, "largest_ha": 0.0, "mean_ha": 0.0, "top_share_pct": 0.0}
+    w, s, e, nn = bbox
+    ha = pixel_area_ha(bbox, cls.shape)
+    lab, k = ndi.label(loss, structure=np.ones((3, 3)))
+    idx = np.arange(1, k + 1)
+    sizes = np.asarray(ndi.sum(loss, lab, idx))
+    order = np.argsort(-sizes)[:n]
+    slices = ndi.find_objects(lab)
+    cms = ndi.center_of_mass(loss, lab, idx)
+    total = float(sizes.sum())
+    out = []
+    for rank, j in enumerate(order, 1):
+        r, c = cms[j]
+        sl = slices[j]
+        ph, pw = sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
+        elong, fill = max(ph, pw) / max(1, min(ph, pw)), sizes[j] / max(1, ph * pw)
+        shape = "linear strip (road, track or edge clearing)" if elong >= 3 and fill < 0.65 else \
+                "compact block (field or plot clearing)" if fill >= 0.55 and elong < 2.2 else "irregular patch"
+        out.append({"rank": rank, "ha": round(float(sizes[j] * ha), 2), "pixels": int(sizes[j]), "share_pct": round(100 * float(sizes[j]) / total, 1),
+                    "lat": round(nn - (r + 0.5) / H * (nn - s), 5), "lon": round(w + (c + 0.5) / W * (e - w), 5),
+                    "x_pct": round(100 * (c + 0.5) / W, 2), "y_pct": round(100 * (r + 0.5) / H, 2), "shape": shape})
+    summary = {"count": int(k), "largest_ha": round(float(sizes.max() * ha), 2), "mean_ha": round(float(sizes.mean() * ha), 2),
+               "top_share_pct": round(100 * float(sizes.max()) / total, 1)}
+    return out, summary
+
+
 def true_color_png(a, gain=3.0):
     rgb = np.clip(a[..., [B04, B03, B02]] * gain, 0, 1) ** (1 / 1.2)
     return _png((rgb * 255).astype(np.uint8))

@@ -1,7 +1,23 @@
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parents[1]  # the backend/ folder
+load_dotenv(BASE_DIR / ".env")
+
+
+def _abs_sqlite(url: str) -> str:
+    """sqlite:///./x.db is relative to wherever uvicorn was launched, which silently creates a second,
+    empty database when the server is started from another folder. Anchor it to backend/ instead."""
+    prefix = "sqlite:///"
+    if url.startswith(prefix) and not url.startswith(prefix + "/") and ":" not in url[len(prefix):len(prefix) + 2]:
+        return prefix + (BASE_DIR / url[len(prefix):]).resolve().as_posix()
+    return url
+
+
+def _abs_dir(p: str) -> str:
+    q = Path(p)
+    return str(q if q.is_absolute() else (BASE_DIR / q).resolve())
 
 
 def _f(name, default):
@@ -9,16 +25,15 @@ def _f(name, default):
 
 
 class Settings:
-    database_url = os.getenv("DATABASE_URL", "sqlite:///./forestwatch_dev.db")
-    jwt_secret = os.getenv("JWT_SECRET", "")
-    jwt_expire_minutes = int(os.getenv("JWT_EXPIRE_MINUTES", "720"))
+    database_url = _abs_sqlite(os.getenv("DATABASE_URL", "sqlite:///./forestwatch_dev.db"))
     cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-    image_dir = os.getenv("IMAGE_DIR", "./data/images")
+    image_dir = _abs_dir(os.getenv("IMAGE_DIR", "./data/images"))
 
     sh_provider = os.getenv("SH_PROVIDER", "cdse").lower()
     sh_client_id = os.getenv("SH_CLIENT_ID", "")
     sh_client_secret = os.getenv("SH_CLIENT_SECRET", "")
     gfw_api_key = os.getenv("GFW_API_KEY", "")
+    geocoder_email = os.getenv("GEOCODER_EMAIL", "")  # optional; Nominatim asks heavy users to identify themselves
 
     ndvi_forest_min = _f("NDVI_FOREST_MIN", 0.60)
     ndvi_loss_max = _f("NDVI_LOSS_MAX", 0.35)

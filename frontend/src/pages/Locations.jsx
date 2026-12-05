@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Trash2, RefreshCw, History } from "lucide-react";
 import { api } from "../api";
-import { useAuth } from "../App.jsx";
+import { useAuth } from "../auth";
 import MapView from "../components/MapView.jsx";
 import { Page, Card, Badge, Spinner, ErrorBox, Empty, fmt } from "../components/Ui.jsx";
 
@@ -24,7 +24,7 @@ export default function Locations() {
     <Page title="Monitored locations" subtitle="Save areas and let ForestWatch check for new Sentinel-2 scenes. Each check compares the newest clear scene with the same season one year earlier.">
       <ErrorBox error={err} />
       <div className="grid gap-4 lg:grid-cols-[1fr_340px]">
-        <MapView height={360} bbox={bbox} onBBox={setBbox} rects={(rows || []).map((l) => ({ name: l.name, bbox: l.bbox }))} focus={focus} />
+        <MapView height={360} bbox={bbox} onBBox={setBbox} onPlace={(t) => setName((n) => n || t)} rects={(rows || []).map((l) => ({ name: l.name, bbox: l.bbox }))} focus={focus} />
         <div className="space-y-4">
           <Card title="Add a location"><form onSubmit={add} className="space-y-3">
             <div><label className="label" htmlFor="n">Name</label><input id="n" className="input" required maxLength={160} value={name} onChange={(e) => setName(e.target.value)} /></div>
