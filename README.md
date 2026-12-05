@@ -1,7 +1,7 @@
 # ForestWatch AI
 
 Deforestation detection and forest monitoring from Sentinel-2 imagery.
-React + Tailwind + Recharts + Leaflet frontend, FastAPI backend, MySQL.
+React + Tailwind + Recharts + Leaflet frontend, FastAPI backend. Runs on your own computer (SQLite, no setup) or on Vercel (Postgres).
 
 ## What it does
 
@@ -28,12 +28,14 @@ forestwatch/
 │   │   ├── main.py        REST API, validation, auth wiring
 │   │   ├── analysis.py    NDVI/NBR change detection, overlays, severity, report text
 │   │   ├── providers.py   Sentinel Hub/CDSE, OData catalogue, GFW, place search
+│   │   ├── labeling.py    connected-component labelling in plain NumPy (replaces SciPy)
+│   │   ├── storage.py     analysis pictures kept in the database
 │   │   ├── insights.py    risk, reliability, hotspots and findings for one analysis
 │   │   ├── services.py    detection orchestration, alerts, email, monitoring scheduler
 │   │   ├── reports.py     CSV, analysis PDF, summary PDF
 │   │   ├── security.py    local workspace owner (no sign-in), rate limiting
 │   │   ├── models.py  db.py  config.py
-│   ├── sql/schema.sql     MySQL DDL (6 tables)
+│   ├── sql/schema.sql     MySQL DDL (optional; tables are also created automatically)
 │   ├── tests/test_analysis.py
 │   ├── requirements.txt   .env.example
 └── frontend/              Vite + React (5 pages: detection, AI analysis, alerts, analytics, locations)
@@ -83,6 +85,34 @@ Production: `npm run build`, serve `dist/` behind the same host as the API, set 
 `GET|POST /api/locations` · `DELETE /api/locations/{id}` · `PUT /api/locations/{id}/monitoring` · `POST /api/locations/{id}/check` ·
 `GET /api/analytics/summary` · `GET /api/reports/csv|pdf|summary-pdf`
 
+## Deploy on Vercel
+
+The repository root already contains everything Vercel needs: `vercel.json`, `api/index.py` (the FastAPI function), a lean root `requirements.txt` and the Vite frontend in `frontend/`.
+
+**1. Push this folder to a Git repository** (the `forestwatch` folder is the repo root, next to `vercel.json`) and import it at vercel.com/new. Leave the framework preset on *Other*; the build settings come from `vercel.json`.
+
+**2. Add a database.** Vercel has no persistent disk, so SQLite cannot work there. In the project open *Storage → Create → Neon (Postgres)* and connect it to the project. That sets `DATABASE_URL`. Tables are created on the first request.
+
+**3. Add environment variables** (Settings → Environment Variables):
+
+| Variable | Value |
+|---|---|
+| `SH_CLIENT_ID`, `SH_CLIENT_SECRET`, `SH_PROVIDER` | Your Copernicus Data Space (`cdse`) or Sentinel Hub OAuth client. Without them only the synthetic demo runs. |
+| `ACCESS_CODE` | **Set this.** There is no sign-in, so without it anyone with the URL can use your satellite quota and see and change your data. The site asks for the code once per browser. (Vercel's own *Deployment Protection* is an alternative.) |
+| `CRON_SECRET` | Any long random string. Lets only Vercel Cron call the daily monitoring job. |
+| `GFW_API_KEY`, `GEOCODER_EMAIL` | Optional. |
+| `ALERT_MIN_HA`, `SEV_*_HA`, `NDVI_*` ... | Optional; same names as in `backend/.env.example`. |
+
+**4. Deploy**, then open `https://<your-app>.vercel.app/api/health`. It should show `"ok": true, "database": "connected"`. If it explains a database problem, fix `DATABASE_URL` and redeploy. (Or from a terminal: `npm i -g vercel`, then `vercel` and `vercel --prod`.)
+
+What differs from running locally:
+- **Monitoring** runs once a day through Vercel Cron (the Hobby plan allows one run per day; change `schedule` in `vercel.json` on Pro). Each run checks at most 3 due locations inside a 40 s budget and defers the rest to the next run. "Check now" on the Locations page works any time.
+- **Request time limit** is set to 60 s in `vercel.json`, which is valid on every plan. A detection fetches both scenes in parallel and normally finishes well inside it; very large areas can time out, and the site then says so. If your plan allows more, raise `maxDuration`.
+- **Response size limit** on Vercel is 4.5 MB, so pictures are stored as JPEG (the loss overlay stays PNG) and previews are capped at 900 px.
+- **Storage**: one analysis uses roughly 1 to 6 MB of database space for its pictures. Neon's free tier has 0.5 GB; delete old analyses on the AI analysis page to free space.
+- Data you created locally is not copied to the hosted database.
+- Rate limits and the place-search cache are per server instance, so they are softer than on a single local server.
+
 ## Troubleshooting
 
 **"Can't reach the ForestWatch backend" / "An old backend is still running" / any 404.** The website now checks `http://127.0.0.1:8000/api/health` before it does anything else and tells you what it found at each address. A healthy backend returns `{"ok": true, "api": 2, ...}`.
@@ -92,7 +122,7 @@ Production: `npm run build`, serve `dist/` behind the same host as the API, set 
 
 **Search finds the wrong place.** Add the region ("Mysore, Karnataka"), or type coordinates (`12.97, 77.59`). If the first hit is not right, press "Not it? n more". Set `GEOCODER_EMAIL` in `backend/.env` if you search heavily.
 
-The database (`forestwatch_dev.db`) and `data/images` now always live inside `backend/`, whichever folder you start the server from.
+The database (`forestwatch_dev.db`) now always lives inside `backend/`, whichever folder you start the server from. Pictures are stored in the database; analyses saved as files under `backend/data/images` by earlier versions are still shown.
 
 ## Security
 

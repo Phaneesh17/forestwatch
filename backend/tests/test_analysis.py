@@ -67,6 +67,46 @@ def test_insights_roundtrip_and_risk(tmp_path=None):
     assert only[:4] == b"\x89PNG"
 
 
+def _flood_fill_count(mask, eight):
+    """Slow, obviously-correct reference for connected components."""
+    H, W = mask.shape; seen = np.zeros_like(mask, bool); n = 0
+    nb = [(-1, 0), (1, 0), (0, -1), (0, 1)] + ([(-1, -1), (-1, 1), (1, -1), (1, 1)] if eight else [])
+    for i in range(H):
+        for j in range(W):
+            if mask[i, j] and not seen[i, j]:
+                n += 1; stack = [(i, j)]; seen[i, j] = True
+                while stack:
+                    y, x = stack.pop()
+                    for dy, dx in nb:
+                        yy, xx = y + dy, x + dx
+                        if 0 <= yy < H and 0 <= xx < W and mask[yy, xx] and not seen[yy, xx]:
+                            seen[yy, xx] = True; stack.append((yy, xx))
+    return n
+
+
+def test_labeling_matches_flood_fill():
+    from app.labeling import label, sizes
+    rng = np.random.default_rng(0)
+    for H, W in [(1, 1), (1, 12), (12, 1), (9, 9), (23, 31)]:
+        for p in (0.1, 0.3, 0.5, 0.7):
+            m = rng.random((H, W)) < p
+            for eight in (False, True):
+                lab, k = label(m, eight)
+                assert k == _flood_fill_count(m, eight)
+                assert (lab > 0).tolist() == m.tolist()
+                assert sizes(lab, k).sum() == m.sum()
+    assert label(np.zeros((5, 5), bool))[1] == 0
+    cb = (np.indices((10, 10)).sum(0) % 2).astype(bool)
+    assert label(cb)[1] == 50 and label(cb, True)[1] == 1
+
+
+def test_database_url_normalisation():
+    from app.config import _norm_db
+    assert _norm_db("postgres://u:p@h/db?sslmode=require") == "postgresql+psycopg2://u:p@h/db?sslmode=require"
+    assert _norm_db("postgresql://u:p@h/db?supa=x&sslmode=require") == "postgresql+psycopg2://u:p@h/db?sslmode=require"
+    assert _norm_db("sqlite:///./x.db") == "sqlite:///./x.db"
+
+
 if __name__ == "__main__":
-    for f in (test_synthetic_pair, test_no_change_gives_no_loss, test_area_math, test_severity, test_hotspots_locate_the_clearings, test_insights_roundtrip_and_risk):
+    for f in (test_synthetic_pair, test_no_change_gives_no_loss, test_area_math, test_severity, test_hotspots_locate_the_clearings, test_insights_roundtrip_and_risk, test_labeling_matches_flood_fill, test_database_url_normalisation):
         f(); print("PASS", f.__name__)

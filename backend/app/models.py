@@ -1,5 +1,6 @@
 from datetime import datetime, date
-from sqlalchemy import String, Integer, Float, Boolean, Date, DateTime, Text, ForeignKey, JSON, Index, func
+from sqlalchemy import String, Integer, Float, Boolean, Date, DateTime, Text, ForeignKey, JSON, Index, LargeBinary, UniqueConstraint, func
+from sqlalchemy.dialects.mysql import LONGBLOB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .db import Base
 
@@ -108,3 +109,15 @@ class AnalysisHistory(Base):
     action: Mapped[str] = mapped_column(String(40), index=True)
     detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+class StoredImage(Base):
+    """Analysis pictures (before/after, NDVI, overlay, comparison). Kept in the database rather than on disk so the app
+    also runs on hosts with no persistent filesystem. Rows are removed with their analysis (ON DELETE CASCADE)."""
+    __tablename__ = "stored_images"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    analysis_id: Mapped[int] = mapped_column(ForeignKey("deforestation_analysis.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(40))
+    mime: Mapped[str] = mapped_column(String(30), default="image/png")
+    data: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+    __table_args__ = (UniqueConstraint("analysis_id", "name", name="uq_stored_image"),)

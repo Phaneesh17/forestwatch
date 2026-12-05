@@ -1,9 +1,23 @@
 import os
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parents[1]  # the backend/ folder
 load_dotenv(BASE_DIR / ".env")
+
+
+def _norm_db(url: str) -> str:
+    """Accept the URLs hosting providers hand out: postgres:// and postgresql:// become the psycopg2 driver, and
+    provider-specific query options that libpq rejects (Supabase's 'supa=...') are dropped."""
+    for old in ("postgres://", "postgresql://"):
+        if url.startswith(old):
+            url = "postgresql+psycopg2://" + url[len(old):]
+    if url.startswith("postgresql"):
+        p = urlsplit(url)
+        q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if k != "supa"]
+        url = urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), p.fragment))
+    return url
 
 
 def _abs_sqlite(url: str) -> str:
@@ -25,7 +39,10 @@ def _f(name, default):
 
 
 class Settings:
-    database_url = _abs_sqlite(os.getenv("DATABASE_URL", "sqlite:///./forestwatch_dev.db"))
+    on_vercel = bool(os.getenv("VERCEL"))
+    database_url = _abs_sqlite(_norm_db(os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or "sqlite:///./forestwatch_dev.db"))
+    access_code = os.getenv("ACCESS_CODE", "")   # optional shared code; when set, every API call must send it
+    cron_secret = os.getenv("CRON_SECRET", "")   # lets Vercel Cron call /api/cron/tick
     cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
     image_dir = _abs_dir(os.getenv("IMAGE_DIR", "./data/images"))
 

@@ -1,0 +1,12 @@
+# Python dependencies for the Vercel deployment (the API function). Kept lean: Vercel limits a function to 250 MB.
+# For running locally see backend/requirements.txt (adds uvicorn and the scheduler).
+fastapi==0.115.6
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+pydantic==2.10.4
+httpx==0.28.1
+numpy==2.1.3
+pillow==11.0.0
+tifffile==2024.12.12
+reportlab==4.2.5
+python-dotenv==1.0.1

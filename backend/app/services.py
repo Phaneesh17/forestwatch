@@ -1,15 +1,16 @@
 import io
 import json
 import smtplib
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
-from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from . import analysis as an
-from . import providers
+from . import providers, storage
 from .config import settings
 from .models import (User, MonitoredLocation, SatelliteImage, DeforestationAnalysis, DeforestationAlert, AnalysisHistory)
 
@@ -32,24 +33,21 @@ def log(db: Session, user_id, action, detail=None, analysis_id=None):
     db.add(AnalysisHistory(user_id=user_id, action=action, detail=(detail or "")[:500], analysis_id=analysis_id))
 
 
-def img_dir(analysis_id: int) -> Path:
-    p = Path(settings.image_dir) / f"analysis_{analysis_id}"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def get_scenes(bbox, before_date, after_date, max_cloud, window_days, demo):
     if demo:
         b, a = an.synthetic_pair()
         return b, a, {"before": {"from": before_date, "to": before_date}, "after": {"from": after_date, "to": after_date}, "resolution_m": None}
     wd = timedelta(days=window_days)
-    b, mb = providers.fetch_scene(bbox, before_date - wd, before_date, max_cloud)
-    a, ma = providers.fetch_scene(bbox, after_date - wd, after_date, max_cloud)
+    with ThreadPoolExecutor(2) as ex:  # both scenes at once: halves the wait, which matters on hosts with a request time limit
+        fb = ex.submit(providers.fetch_scene, bbox, before_date - wd, before_date, max_cloud)
+        fa = ex.submit(providers.fetch_scene, bbox, after_date - wd, after_date, max_cloud)
+        (b, mb), (a, ma) = fb.result(), fa.result()
     return b, a, {"before": {"from": before_date - wd, "to": before_date}, "after": {"from": after_date - wd, "to": after_date}, "resolution_m": mb["resolution_m"]}
 
 
-def _composite(b_png, a_png, o_png, path, labels):
-    b, a = Image.open(io.BytesIO(b_png)).convert("RGB"), Image.open(io.BytesIO(a_png)).convert("RGB")
+def _composite(b_img, a_img, o_png, labels):
+    """Side-by-side before/after with the overlay on the right; returns JPEG bytes."""
+    b, a = Image.open(io.BytesIO(b_img)).convert("RGB"), Image.open(io.BytesIO(a_img)).convert("RGB")
     o = Image.open(io.BytesIO(o_png)).convert("RGBA")
     a_ov = a.convert("RGBA"); a_ov.alpha_composite(o)
     w, h = b.size
@@ -57,7 +55,9 @@ def _composite(b_png, a_png, o_png, path, labels):
     canvas.paste(b, (0, 28)); canvas.paste(a_ov.convert("RGB"), (w, 28))
     d = ImageDraw.Draw(canvas)
     d.text((8, 8), labels[0], fill=(220, 255, 220)); d.text((w + 8, 8), labels[1], fill=(220, 255, 220))
-    canvas.save(path, "PNG")
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=88, optimize=True)
+    return buf.getvalue()
 
 
 def run_detection(db: Session, user: User, bbox, before_date: date, after_date: date, max_cloud=None, window_days=30,
@@ -76,17 +76,19 @@ def run_detection(db: Session, user: User, bbox, before_date: date, after_date: 
         loss_pct_of_forest=st["loss_pct_of_forest"], valid_pixel_pct=st["valid_pixel_pct"], confidence=None,
         report_text=an.write_report(st, before_date, after_date, name, demo, th))
     db.add(rec); db.flush()
-    d = img_dir(rec.id)
-    pngs = {"before": an.true_color_png(b), "after": an.true_color_png(a), "before_ndvi": an.ndvi_png(b), "after_ndvi": an.ndvi_png(a),
-            "before_false": an.false_color_png(b), "after_false": an.false_color_png(a), "overlay": an.overlay_png(cls)}
-    for k, v in pngs.items():
-        (d / f"{k}.png").write_bytes(v)
-    _composite(pngs["before"], pngs["after"], pngs["overlay"], d / "comparison.png", (f"Before {before_date}", f"After {after_date} + loss overlay"))
-    rec.overlay_path = str(d / "overlay.png")
+    jpg = lambda arr: an._jpeg(arr, 90)   # opaque pictures as JPEG; the overlay keeps PNG for its transparency
+    pics = {"before": jpg(an.true_color_rgb(b)), "after": jpg(an.true_color_rgb(a)), "before_ndvi": jpg(an.ndvi_rgb(b)), "after_ndvi": jpg(an.ndvi_rgb(a)),
+            "before_false": jpg(an.false_color_rgb(b)), "after_false": jpg(an.false_color_rgb(a))}
+    overlay = an.overlay_png(cls)
+    for k, v in pics.items():
+        storage.save(db, rec.id, k, v, "image/jpeg")
+    storage.save(db, rec.id, "overlay", overlay, "image/png")
+    storage.save(db, rec.id, "comparison", _composite(pics["before"], pics["after"], overlay, (f"Before {before_date}", f"After {after_date} + loss overlay")), "image/jpeg")
+    rec.overlay_path = f"db:analysis/{rec.id}/overlay"
     imgs = []
     for tag, dd in (("before", meta["before"]), ("after", meta["after"])):
         im = SatelliteImage(user_id=user.id, location_id=location.id if location else None, source=source, acquisition_from=dd["from"],
-                            acquisition_to=dd["to"], bbox=list(bbox), file_path=str(d / f"{tag}.png"), is_demo=demo,
+                            acquisition_to=dd["to"], bbox=list(bbox), file_path=f"db:analysis/{rec.id}/{tag}", is_demo=demo,
                             valid_pixel_pct=st["valid_pixel_pct"], cloud_cover_pct=round(100 - st["valid_pixel_pct"], 1))
         db.add(im); imgs.append(im)
     db.flush()
@@ -163,16 +165,31 @@ def check_location(db: Session, loc: MonitoredLocation, user: User):
     return {"status": loc.monitoring_status, "message": loc.monitoring_message, "analysis_id": rec.id}
 
 
-def scheduler_tick():
-    from .db import SessionLocal
+def scheduler_tick(budget_s=None, max_checks=None):
+    """Check every monitored location whose interval has elapsed, oldest first. A time/count budget lets a hosted cron
+    call do a safe slice of the work per invocation; the rest is picked up on the next call."""
+    from .db import SessionLocal, ensure_schema
+    ensure_schema()
+    started, done, skipped = time.time(), 0, 0
     db = SessionLocal()
     try:
         now = datetime.utcnow()
-        for loc in db.query(MonitoredLocation).filter(MonitoredLocation.monitoring_enabled.is_(True)).all():
-            if loc.last_checked_at and now - loc.last_checked_at < timedelta(days=loc.frequency_days):
+        locs = db.query(MonitoredLocation).filter(MonitoredLocation.monitoring_enabled.is_(True)).all()
+        due = [l for l in locs if not l.last_checked_at or now - l.last_checked_at >= timedelta(days=l.frequency_days)]
+        due.sort(key=lambda l: l.last_checked_at or datetime.min)
+        for loc in due:
+            if (budget_s and time.time() - started > budget_s) or (max_checks and done >= max_checks):
+                skipped += 1
                 continue
             user = db.get(User, loc.user_id)
             if user:
-                check_location(db, loc, user)
+                try:
+                    check_location(db, loc, user)
+                except Exception as e:  # one failing area must not stop the others
+                    db.rollback()
+                    loc.monitoring_status, loc.monitoring_message, loc.last_checked_at = "error", f"Check failed: {str(e)[:300]}", datetime.utcnow()
+                    db.commit()
+                done += 1
+        return {"due": len(due), "checked": done, "deferred": skipped, "seconds": round(time.time() - started, 1)}
     finally:
         db.close()

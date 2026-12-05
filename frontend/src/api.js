@@ -3,9 +3,18 @@
 // Before the first real request the client checks /api/health and confirms it is talking to a ForestWatch
 // backend of the right version. If the dev proxy is not applied it also tries the backend directly. This turns
 // the old vague "Request failed (404)" (a wrong server, a stale backend or a missing proxy) into one clear screen.
-const REQUIRED_API = 2;
+const REQUIRED_API = 3;
 const ENV_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
-const CANDIDATES = ENV_BASE ? [ENV_BASE] : ["", "http://127.0.0.1:8000", "http://localhost:8000"];
+// Locally the page may be served without the dev proxy, so the backend is also tried directly. On a hosted site the API is always same-origin.
+export const IS_LOCAL = ["localhost", "127.0.0.1", "[::1]", ""].includes(window.location.hostname);
+const CANDIDATES = ENV_BASE ? [ENV_BASE] : IS_LOCAL ? ["", "http://127.0.0.1:8000", "http://localhost:8000"] : [""];
+
+// Optional shared access code (only when the server sets ACCESS_CODE).
+let accessCode = localStorage.getItem("fw_access") || "";
+export const hasAccessCode = () => !!accessCode;
+export const setAccessCode = (c) => { accessCode = c; c ? localStorage.setItem("fw_access", c) : localStorage.removeItem("fw_access"); };
+let onAccessNeeded = () => {};
+export const setAccessNeededHandler = (f) => { onAccessNeeded = f; };
 
 localStorage.removeItem("fw_token");   // left over from when the app had a sign-in
 
@@ -32,13 +41,16 @@ async function probe(candidate) {
     if (!res.ok) return { where, problem: `answered ${res.status}, which is not the ForestWatch API` };
     if (!type.includes("json")) return { where, problem: "answered with a web page instead of the API" };
     const j = await res.json();
-    if (j.ok !== true) return { where, problem: "answered, but the database is not healthy" };
+    if (j.ok !== true) return { where, problem: j.message || "answered, but the database is not healthy", dbProblem: true };
     if ((j.api || 1) < REQUIRED_API) return { where, problem: "is an OLD ForestWatch backend that is still running", stale: true };
     return { where, ok: true, candidate, health: j };
   } catch {
     return { where, problem: "did not answer (not running, or blocked)" };
   } finally { t.done(); }
 }
+
+let health = null;
+export const getHealth = () => health;
 
 export function connect(force = false) {
   if (base !== null && !force) return Promise.resolve();
@@ -49,7 +61,7 @@ export function connect(force = false) {
     const tried = [];
     for (const c of order) {
       const r = await probe(c);
-      if (r.ok) { base = c; sessionStorage.setItem("fw_base", c); return r.health; }
+      if (r.ok) { base = c; health = r.health; sessionStorage.setItem("fw_base", c); return r.health; }
       tried.push(r);
     }
     throw new ApiError("ForestWatch backend is not reachable.", 0, { tried, stale: tried.some((t) => t.stale) });
@@ -66,7 +78,7 @@ async function req(method, path, body, { raw = false, signal, timeout = 60000 } 
   try {
     res = await fetch(base + path, {
       method, signal: t.signal,
-      headers: body ? { "Content-Type": "application/json" } : {},
+      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(accessCode ? { "X-Access-Code": accessCode } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
@@ -75,6 +87,7 @@ async function req(method, path, body, { raw = false, signal, timeout = 60000 } 
     base = null; connecting = null;                                // re-check the connection next time
     throw new ApiError("Lost contact with the ForestWatch backend. Check that it is still running.");
   } finally { t.done(); }
+  if (res.status === 401) { setAccessCode(""); onAccessNeeded(); throw new ApiError("Access code required.", 401); }
   if (!res.ok) {
     let d = {};
     try { d = await res.json(); } catch { /* not JSON */ }
@@ -82,7 +95,8 @@ async function req(method, path, body, { raw = false, signal, timeout = 60000 } 
     const routeMissing = res.status === 404 && (!detail || detail === "Not Found");   // no such endpoint: a stale or foreign server
     if (routeMissing) { base = null; connecting = null; }                              // verify the connection again next time
     throw new ApiError(routeMissing ? "The running backend does not support this feature. Close every old ForestWatch backend window and start it again."
-      : detail || `Something went wrong (${res.status}).`, res.status, { providerError: !!d.provider_error });
+      : detail || (res.status === 504 || res.status === 502 ? "The server ran out of time. Hosted deployments have a time limit per request: try a smaller area or fewer days in the search window, then run it again."
+      : `Something went wrong (${res.status}).`), res.status, { providerError: !!d.provider_error });
   }
   if (res.status === 204) return null;
   return raw ? res.blob() : res.json();

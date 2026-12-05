@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Routes, Route, NavLink, Navigate, useLocation } from "react-router-dom";
 import { ScanSearch, BrainCircuit, BellRing, BarChart3, MapPin, Trees, Menu, Loader2, ServerCrash, RotateCw } from "lucide-react";
-import { api, connect } from "./api";
+import { api, connect, getHealth, hasAccessCode, setAccessCode, setAccessNeededHandler, IS_LOCAL } from "./api";
 import { AuthCtx, useAuth } from "./auth";
 
 // each page (and its charting / map code) loads only when first opened
@@ -16,19 +16,38 @@ const NAV = [["/detect", "Deforestation detection", ScanSearch], ["/ai", "AI for
 
 const Splash = ({ text = "Loading…" }) => <div className="grid h-full min-h-[50vh] place-items-center"><div className="flex items-center gap-2 text-sm text-white/70"><Loader2 className="h-4 w-4 animate-spin" />{text}</div></div>;
 
+function AccessGate({ onSubmit, rejected }) {
+  const [code, setCode] = useState("");
+  return (
+    <div className="grid min-h-full place-items-center p-4">
+      <form className="glass w-full max-w-sm space-y-3 p-6" onSubmit={(e) => { e.preventDefault(); if (code.trim()) onSubmit(code.trim()); }}>
+        <div className="flex items-center gap-2"><Trees className="h-6 w-6 text-neon" /><h1 className="font-display text-xl font-bold">ForestWatch AI</h1></div>
+        <p className="text-sm text-white/65">This deployment is protected. Enter the access code set by its owner.</p>
+        <label className="label" htmlFor="ac">Access code</label>
+        <input id="ac" className="input" type="password" autoFocus autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} />
+        {rejected && <p role="alert" className="text-sm text-red-300">That code was not accepted.</p>}
+        <button className="btn w-full" disabled={!code.trim()}>Continue</button>
+      </form>
+    </div>
+  );
+}
+
 function BackendDown({ error, onRetry, busy }) {
+  const db = error.tried?.some((t) => t.dbProblem);
   return (
     <div className="grid min-h-full place-items-center p-4">
       <div className="glass w-full max-w-xl p-6">
-        <div className="flex items-center gap-3"><ServerCrash className="h-7 w-7 text-red-300" /><h1 className="text-xl font-bold">{error.stale ? "An old backend is still running" : "Can’t reach the ForestWatch backend"}</h1></div>
+        <div className="flex items-center gap-3"><ServerCrash className="h-7 w-7 text-red-300" /><h1 className="text-xl font-bold">{db ? "The database isn’t ready" : error.stale ? "An old backend is still running" : IS_LOCAL ? "Can’t reach the ForestWatch backend" : "ForestWatch’s API isn’t responding"}</h1></div>
         <p className="mt-3 text-sm text-white/70">
-          {error.stale ? "Something on port 8000 answered, but it is an older ForestWatch build. Close every old “ForestWatch Backend” window, then run START_FORESTWATCH.bat again."
+          {db ? (IS_LOCAL ? "The backend is running but cannot use its database. Check DATABASE_URL in backend/.env." : "The API is running but cannot use its database. In the Vercel project check Settings → Environment Variables → DATABASE_URL, then redeploy.")
+            : !IS_LOCAL ? "The site loaded but its API did not answer correctly. Open the Vercel project → Logs (or Deployments → Functions) to see the error."
+            : error.stale ? "Something on port 8000 answered, but it is an older ForestWatch build. Close every old “ForestWatch Backend” window, then run START_FORESTWATCH.bat again."
             : "The website is open, but the server behind it is not answering correctly. Start it with START_FORESTWATCH.bat and keep its window open."}
         </p>
         <ul className="mt-4 space-y-1 rounded-lg bg-black/40 p-3 font-mono text-xs text-white/70">
           {error.tried?.map((t) => <li key={t.where}>{t.where}: {t.problem}</li>)}
         </ul>
-        <p className="mt-3 text-xs text-white/50">A healthy backend returns <code>{"{\"ok\": true}"}</code> at http://127.0.0.1:8000/api/health. If another program uses port 8000, close it first.</p>
+        <p className="mt-3 text-xs text-white/50">A healthy API returns <code>{"{\"ok\": true}"}</code> at <code>/api/health</code>.{IS_LOCAL && " If another program uses port 8000, close it first."}</p>
         <button className="btn mt-4" onClick={onRetry} disabled={busy}><RotateCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} />Try again</button>
       </div>
     </div>
@@ -68,7 +87,7 @@ function Shell({ children, newAlerts }) {
 
 export default function App() {
   const [conn, setConn] = useState({ state: "checking", error: null });
-  const [user, setUser] = useState(null), [newAlerts, setNewAlerts] = useState(0), [userError, setUserError] = useState(null);
+  const [user, setUser] = useState(null), [newAlerts, setNewAlerts] = useState(0), [userError, setUserError] = useState(null), [needAccess, setNeedAccess] = useState(false), [rejected, setRejected] = useState(false);
 
   const check = useCallback(async () => {
     setConn((c) => ({ ...c, state: "checking" }));
@@ -76,8 +95,15 @@ export default function App() {
   }, []);
   useEffect(() => { check(); }, [check]);
 
-  const loadUser = useCallback(() => { setUserError(null); api.get("/api/auth/me").then(setUser).catch(setUserError); }, []);
-  useEffect(() => { if (conn.state === "ok") loadUser(); }, [conn.state, loadUser]);
+  useEffect(() => { setAccessNeededHandler(() => setNeedAccess(true)); }, []);
+  const loadUser = useCallback(() => {
+    setUserError(null);
+    api.get("/api/auth/me").then((u) => { setUser(u); setNeedAccess(false); setRejected(false); }).catch((e) => { if (e.status !== 401) setUserError(e); });
+  }, []);
+  useEffect(() => {
+    if (conn.state !== "ok") return;
+    if (getHealth()?.access_required && !hasAccessCode()) setNeedAccess(true); else loadUser();
+  }, [conn.state, loadUser]);
 
   // unread-alert badge: refresh now, every minute, and whenever the Alerts page changes something
   const refreshBadge = useCallback(() => { if (user) api.get("/api/alerts/summary").then((s) => setNewAlerts(s.by_status.NEW)).catch(() => {}); }, [user]);
@@ -89,6 +115,7 @@ export default function App() {
   }, [refreshBadge]);
 
   if (conn.state === "down") return <BackendDown error={conn.error} onRetry={check} busy={false} />;
+  if (needAccess) return <AccessGate rejected={rejected} onSubmit={(c) => { setRejected(true); setAccessCode(c); loadUser(); }} />;
   if (userError) return <BackendDown error={{ tried: [{ where: "/api/auth/me", problem: userError.message }] }} onRetry={loadUser} busy={false} />;
   if (conn.state === "checking" || !user) return <Splash text="Connecting to ForestWatch…" />;
   return (

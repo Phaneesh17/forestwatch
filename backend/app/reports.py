@@ -61,7 +61,7 @@ def _doc(buf, title):
     return SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=16 * mm, bottomMargin=16 * mm, title=title)
 
 
-def analysis_pdf(r, image_path, ins=None) -> bytes:
+def analysis_pdf(r, image_path, ins=None) -> bytes:  # image_path: picture bytes or a file path
     buf = io.BytesIO()
     doc = _doc(buf, f"ForestWatch analysis {r.id}")
     ss = getSampleStyleSheet()
@@ -88,8 +88,9 @@ def analysis_pdf(r, image_path, ins=None) -> bytes:
             ["Usable pixels", n(r.valid_pixel_pct, 1) + " %"],
             ["Method", r.method + " (rule-based, no trained model)"]]
     el += [_table(data, [75 * mm, 100 * mm]), Spacer(1, 10)]
-    if image_path and Path(image_path).exists():
-        el += [RLImage(image_path, width=175 * mm, height=175 * mm * 0.5, kind="proportional"),
+    image = io.BytesIO(image_path) if isinstance(image_path, (bytes, bytearray)) else (image_path if image_path and Path(image_path).exists() else None)
+    if image:
+        el += [RLImage(image, width=175 * mm, height=175 * mm * 0.5, kind="proportional"),
                Paragraph("Left: older image. Right: recent image with overlay (red = suspected loss, yellow = uncertain, orange = probable fire, green = stable forest).", ss["Italic"]),
                Spacer(1, 8)]
     if ins and ins["hotspots"]:

@@ -4,6 +4,7 @@ Everything here is derived from numbers already measured by the rule-based pipel
 overlay. Nothing is predicted and no model confidence is invented; every label states the rule behind it.
 """
 from datetime import date
+import io
 from pathlib import Path
 
 import numpy as np
@@ -18,12 +19,16 @@ CLASS_KEYS = {"stable": 2, "loss": 3, "uncertain": 4, "fire": 5}
 RISK_ORDER = ["None", "Low", "Moderate", "High", "Severe"]
 
 
-def load_cls(path):
-    """Rebuild the class map from the saved overlay PNG. Works for analyses saved before this module existed."""
-    p = Path(path)
-    if not p.exists():
+def load_cls(src):
+    """Rebuild the class map from the saved overlay PNG (bytes or a file path). None if there is no overlay."""
+    if src is None:
         return None
-    rgba = np.asarray(Image.open(p).convert("RGBA"))
+    if not isinstance(src, (bytes, bytearray)):
+        p = Path(src)
+        if not p.exists():
+            return None
+        src = p.read_bytes()
+    rgba = np.asarray(Image.open(io.BytesIO(src)).convert("RGBA"))
     cls = np.zeros(rgba.shape[:2], np.uint8)
     visible = rgba[..., 3] > 0
     for k, rgb in _RGB.items():
@@ -31,8 +36,8 @@ def load_cls(path):
     return cls
 
 
-def filtered_overlay_png(path, show):
-    cls = load_cls(path)
+def filtered_overlay_png(src, show):
+    cls = load_cls(src)
     if cls is None:
         return None
     keep = [CLASS_KEYS[s] for s in show if s in CLASS_KEYS]

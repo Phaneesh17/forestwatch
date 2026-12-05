@@ -1,47 +1,57 @@
 import base64
-import shutil
+import hmac
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, FileResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 
-from . import analysis as an, insights, providers, reports, services
+from . import analysis as an, insights, providers, reports, services, storage
 from .config import settings
-from .db import Base, engine, get_db
-from .models import (User, MonitoredLocation, SatelliteImage, DeforestationAnalysis, DeforestationAlert, AnalysisHistory)
+from .db import engine, get_db, ensure_schema, db_error_text, DB_PROBLEM
+from .models import User, MonitoredLocation, DeforestationAnalysis, DeforestationAlert
 from .security import current_user, rate_limit
 
 MIN_DATE, MAX_AREA_HA = date(2017, 1, 1), 100_000
-API_VERSION = 2  # the frontend refuses to run against an older backend (e.g. a stale one still listening on port 8000)
+API_VERSION = 3  # the frontend refuses to run against an older backend (e.g. a stale one still listening on port 8000)
 ALERT_STATUS = "^(NEW|REVIEWED|DISMISSED)$"
 
 
 @asynccontextmanager
 async def lifespan(app):
-    Base.metadata.create_all(engine)
-    Path(settings.image_dir).mkdir(parents=True, exist_ok=True)
-    with engine.begin() as c:  # alerts left behind by deletes made before foreign keys were enforced on SQLite
-        c.execute(delete(DeforestationAlert).where(~DeforestationAlert.analysis_id.in_(select(DeforestationAnalysis.id))))
-    sched = BackgroundScheduler(daemon=True)
-    sched.add_job(services.scheduler_tick, "interval", minutes=settings.tick_minutes, max_instances=1, coalesce=True)
-    sched.start()
+    sched = None
+    if not settings.on_vercel:  # on Vercel there is no always-on process: Vercel Cron calls /api/cron/tick instead
+        ensure_schema()
+        from apscheduler.schedulers.background import BackgroundScheduler
+        sched = BackgroundScheduler(daemon=True)
+        sched.add_job(services.scheduler_tick, "interval", minutes=settings.tick_minutes, max_instances=1, coalesce=True)
+        sched.start()
     yield
-    sched.shutdown(wait=False)
+    if sched:
+        sched.shutdown(wait=False)
 
 
-app = FastAPI(title="ForestWatch AI", version="1.1.0", lifespan=lifespan)
+def check_access(request: Request):
+    """Optional shared access code. With ACCESS_CODE unset the app is open (fine on your own computer). On a public URL set it."""
+    if not settings.access_code:
+        return
+    p = request.url.path
+    if p == "/api/health" or p.startswith("/api/cron/"):
+        return
+    if not hmac.compare_digest(request.headers.get("x-access-code", "").encode(), settings.access_code.encode()):
+        raise HTTPException(401, "Access code required.")
+
+
+app = FastAPI(title="ForestWatch AI", version="1.2.0", lifespan=lifespan, dependencies=[Depends(check_access)])
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-                   allow_credentials=False, allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+                   allow_credentials=False, allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type", "X-Access-Code"])
 
 
 @app.exception_handler(providers.ProviderError)
@@ -175,9 +185,27 @@ def area_key(bbox, demo):
 
 # ---------- system ----------
 @app.get("/api/health")
-def health(db: Session = Depends(get_db)):
-    db.execute(select(1))
-    return {"ok": True, "api": API_VERSION, "database": "connected", "satellite_credentials": settings.sh_configured, "gfw_key": bool(settings.gfw_api_key)}
+def health():
+    base = {"ok": False, "api": API_VERSION, "platform": "vercel" if settings.on_vercel else "local", "satellite_credentials": settings.sh_configured,
+            "gfw_key": bool(settings.gfw_api_key), "access_required": bool(settings.access_code)}
+    if DB_PROBLEM:
+        return {**base, "database": "not configured", "message": DB_PROBLEM}
+    try:
+        ensure_schema()
+        with engine.connect() as c:
+            c.execute(select(1))
+    except Exception as e:
+        return {**base, "database": "error", "message": "Database connection failed. Check DATABASE_URL. (" + db_error_text(e) + ")"}
+    return {**base, "ok": True, "database": "connected"}
+
+
+@app.get("/api/cron/tick")
+def cron_tick(request: Request):
+    """Called by Vercel Cron (which sends 'Authorization: Bearer $CRON_SECRET'). Checks a limited slice of due locations."""
+    expected = f"Bearer {settings.cron_secret}".encode()
+    if not settings.cron_secret or not hmac.compare_digest(request.headers.get("authorization", "").encode(), expected):
+        raise HTTPException(401, "Unauthorized.")
+    return services.scheduler_tick(budget_s=40, max_checks=3)
 
 
 # ---------- workspace owner (no sign-in) ----------
@@ -206,10 +234,11 @@ def geocode(q: str = Query(min_length=2, max_length=120), user=Depends(current_u
 @app.post("/api/satellite/compare", dependencies=[Depends(rate_limit("compare", 10))])
 def sat_compare(p: Compare, db: Session = Depends(get_db), user: User = Depends(current_user)):
     b, a, meta = services.get_scenes(p.bbox, p.before_date, p.after_date, p.max_cloud, p.window_days, False)
-    enc = lambda x: "data:image/png;base64," + base64.b64encode(x).decode()
+    enc = lambda x: "data:image/jpeg;base64," + base64.b64encode(x).decode()
     vb, va = an.valid_mask(b), an.valid_mask(a)
     services.log(db, user.id, "compare", f"{p.before_date} vs {p.after_date}"); db.commit()
-    side = lambda arr, v, k: {"truecolor": enc(an.true_color_png(arr)), "falsecolor": enc(an.false_color_png(arr)), "ndvi": enc(an.ndvi_png(arr)),
+    pv = lambda rgb: enc(an._jpeg(rgb, 82, 900))
+    side = lambda arr, v, k: {"truecolor": pv(an.true_color_rgb(arr)), "falsecolor": pv(an.false_color_rgb(arr)), "ndvi": pv(an.ndvi_rgb(arr)),
                               "mean_ndvi": float(an.ndvi(arr)[v].mean()) if v.any() else None, "valid_pct": float(v.mean() * 100),
                               "window": [str(meta[k]["from"]), str(meta[k]["to"])]}
     return {"before": side(b, vb, "before"), "after": side(a, va, "after"), "resolution_m": meta["resolution_m"], "is_demo": False}
@@ -250,7 +279,7 @@ def delete_analysis(aid: int, db: Session = Depends(get_db), user: User = Depend
     r = own(db, DeforestationAnalysis, aid, user)
     services.log(db, user.id, "analysis_deleted", f"#{r.id} {r.place_name}")
     db.delete(r); db.commit()
-    shutil.rmtree(services.img_dir(aid), ignore_errors=True)
+    storage.purge_legacy(aid)
 
 
 @app.get("/api/analysis/{aid}/insights")
@@ -264,7 +293,18 @@ def _insights(db, r, user):
     same = [x for x in db.scalars(select(DeforestationAnalysis).where(DeforestationAnalysis.user_id == user.id)
                                   .order_by(DeforestationAnalysis.after_date, DeforestationAnalysis.id).limit(500)).all() if area_key(x.bbox, x.is_demo) == key]
     hist = [{"id": x.id, "before_date": str(x.before_date), "after_date": str(x.after_date), "loss_ha": x.loss_ha, "loss_pct": x.loss_pct_of_forest} for x in same]
-    return insights.build(r, insights.load_cls(services.img_dir(r.id) / "overlay.png"), services.sev_cfg(), hist, monitored=r.location_id is not None)
+    return insights.build(r, insights.load_cls(_overlay_bytes(db, r.id)), services.sev_cfg(), hist, monitored=r.location_id is not None)
+
+
+def _overlay_bytes(db, aid):
+    got = storage.load(db, aid, "overlay")
+    return got[0] if got else None
+
+
+def _image_response(got):
+    if got is None:  # an empty pixel keeps the page quiet; the insights endpoint reports the missing picture in words
+        return Response(BLANK_PNG, media_type="image/png", headers={"X-Placeholder": "1", "Cache-Control": "no-store"})
+    return Response(got[0], media_type=got[1], headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/analysis/{aid}/image/{name}")
@@ -272,20 +312,15 @@ def analysis_image(aid: int, name: str, db: Session = Depends(get_db), user: Use
     own(db, DeforestationAnalysis, aid, user)
     if name not in IMG_NAMES:
         raise HTTPException(404, "Unknown image.")
-    f = services.img_dir(aid) / f"{name}.png"
-    if not f.exists():  # an empty pixel keeps the page quiet; the insights endpoint reports the missing file in words
-        return Response(BLANK_PNG, media_type="image/png", headers={"X-Placeholder": "1", "Cache-Control": "no-store"})
-    return FileResponse(f, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+    return _image_response(storage.load(db, aid, name))
 
 
 @app.get("/api/analysis/{aid}/overlay")
 def analysis_overlay(aid: int, show: str = Query("loss,uncertain,fire,stable", pattern="^[a-z,]{0,40}$"),
                      db: Session = Depends(get_db), user: User = Depends(current_user)):
     own(db, DeforestationAnalysis, aid, user)
-    png = insights.filtered_overlay_png(services.img_dir(aid) / "overlay.png", [s for s in show.split(",") if s])
-    if png is None:
-        return Response(BLANK_PNG, media_type="image/png", headers={"X-Placeholder": "1", "Cache-Control": "no-store"})
-    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+    png = insights.filtered_overlay_png(_overlay_bytes(db, aid), [s for s in show.split(",") if s])
+    return _image_response((png, "image/png") if png else None)
 
 
 # ---------- alerts ----------
@@ -330,7 +365,7 @@ def alert_detail(aid: int, db: Session = Depends(get_db), user: User = Depends(c
     r = db.get(DeforestationAnalysis, a.analysis_id)
     if not r:
         raise HTTPException(404, "The analysis behind this alert was deleted.")
-    cls = insights.load_cls(services.img_dir(r.id) / "overlay.png")
+    cls = insights.load_cls(_overlay_bytes(db, r.id))
     spots = an.hotspots(cls, r.bbox, 3)[0] if cls is not None else []
     return {**alert_out(a), "analysis": analysis_out(r), "hotspots": spots}
 
@@ -376,7 +411,7 @@ def delete_location(lid: int, db: Session = Depends(get_db), user: User = Depend
     services.log(db, user.id, "location_deleted", l.name)
     db.delete(l); db.commit()
     for i in ids:
-        shutil.rmtree(services.img_dir(i), ignore_errors=True)
+        storage.purge_legacy(i)
 
 
 @app.put("/api/locations/{lid}/monitoring")
@@ -491,5 +526,6 @@ def report_summary_pdf(source: str = Query("all", pattern=SOURCE_RE), date_from:
 @app.get("/api/reports/pdf")
 def report_pdf(analysis_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     r = own(db, DeforestationAnalysis, analysis_id, user)
-    pdf = reports.analysis_pdf(r, str(services.img_dir(r.id) / "comparison.png"), _insights(db, r, user))
+    comparison = storage.load(db, r.id, "comparison")
+    pdf = reports.analysis_pdf(r, comparison[0] if comparison else None, _insights(db, r, user))
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="forestwatch_report_{r.id}.pdf"'})

@@ -7,7 +7,7 @@ import io
 import math
 import numpy as np
 from PIL import Image
-from scipy import ndimage as ndi
+from .labeling import label, sizes as label_sizes
 
 B02, B03, B04, B08, B12, SCL, MASK = range(7)
 # SCL classes treated as unusable: no data, saturated, cloud shadow, cloud medium/high, cirrus, snow/ice
@@ -46,10 +46,9 @@ def bbox_area_ha(bbox):
 def _clean(mask, min_px):
     if min_px <= 1 or not mask.any():
         return mask
-    lab, n = ndi.label(mask)
-    sizes = ndi.sum(mask, lab, range(1, n + 1))
+    lab, n = label(mask)
     keep = np.zeros(n + 1, bool)
-    keep[1:] = sizes >= min_px
+    keep[1:] = label_sizes(lab, n) >= min_px
     return keep[lab]
 
 
@@ -108,18 +107,15 @@ def hotspots(cls, bbox, n=6):
         return [], {"count": 0, "largest_ha": 0.0, "mean_ha": 0.0, "top_share_pct": 0.0}
     w, s, e, nn = bbox
     ha = pixel_area_ha(bbox, cls.shape)
-    lab, k = ndi.label(loss, structure=np.ones((3, 3)))
-    idx = np.arange(1, k + 1)
-    sizes = np.asarray(ndi.sum(loss, lab, idx))
-    order = np.argsort(-sizes)[:n]
-    slices = ndi.find_objects(lab)
-    cms = ndi.center_of_mass(loss, lab, idx)
+    lab, k = label(loss, eight=True)
+    sizes = label_sizes(lab, k)
+    order = np.argsort(-sizes, kind="stable")[:n]
     total = float(sizes.sum())
     out = []
     for rank, j in enumerate(order, 1):
-        r, c = cms[j]
-        sl = slices[j]
-        ph, pw = sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
+        rr, cc = np.nonzero(lab == j + 1)
+        r, c = rr.mean(), cc.mean()
+        ph, pw = int(rr.max() - rr.min() + 1), int(cc.max() - cc.min() + 1)
         elong, fill = max(ph, pw) / max(1, min(ph, pw)), sizes[j] / max(1, ph * pw)
         shape = "linear strip (road, track or edge clearing)" if elong >= 3 and fill < 0.65 else \
                 "compact block (field or plot clearing)" if fill >= 0.55 and elong < 2.2 else "irregular patch"
@@ -131,22 +127,36 @@ def hotspots(cls, bbox, n=6):
     return out, summary
 
 
-def true_color_png(a, gain=3.0):
-    rgb = np.clip(a[..., [B04, B03, B02]] * gain, 0, 1) ** (1 / 1.2)
-    return _png((rgb * 255).astype(np.uint8))
+def true_color_rgb(a, gain=3.0):
+    return (np.clip(a[..., [B04, B03, B02]] * gain, 0, 1) ** (1 / 1.2) * 255).astype(np.uint8)
 
 
-def ndvi_png(a):
+def false_color_rgb(a, gain=2.5):
+    return (np.clip(a[..., [B08, B04, B03]] * gain, 0, 1) ** (1 / 1.2) * 255).astype(np.uint8)
+
+
+def ndvi_rgb(a):
     v = np.clip(ndvi(a), -0.2, 0.9)
     t = (v + 0.2) / 1.1
     rgb = np.stack([(1 - t) * 190 + t * 20, 60 + t * 170, 40 + (1 - t) * 20], -1)
     rgb[~valid_mask(a)] = (40, 40, 40)
-    return _png(rgb.astype(np.uint8))
+    return rgb.astype(np.uint8)
 
 
-def false_color_png(a, gain=2.5):
-    rgb = np.clip(a[..., [B08, B04, B03]] * gain, 0, 1) ** (1 / 1.2)
-    return _png((rgb * 255).astype(np.uint8))
+def true_color_png(a, gain=3.0): return _png(true_color_rgb(a, gain))
+def ndvi_png(a): return _png(ndvi_rgb(a))
+def false_color_png(a, gain=2.5): return _png(false_color_rgb(a, gain))
+
+
+def _jpeg(arr, q=90, max_px=None):
+    """Opaque pictures as JPEG: roughly a tenth of the size of PNG for satellite imagery, which keeps every API response
+    well under the 4.5 MB limit of serverless hosts."""
+    im = Image.fromarray(arr)
+    if max_px and max(im.size) > max_px:
+        im.thumbnail((max_px, max_px), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=q, optimize=True)
+    return buf.getvalue()
 
 
 COLORS = {2: (34, 197, 94, 110), 3: (239, 68, 68, 200), 4: (250, 204, 21, 160), 5: (249, 115, 22, 170)}
